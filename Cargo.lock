@@ -228,6 +228,7 @@ dependencies = [
 name = "beam-ffi"
 version = "0.1.0"
 dependencies = [
+ "beam-audio",
  "beam-discovery",
  "beam-net",
  "beam-pair",
@@ -246,6 +247,7 @@ name = "beam-gamestream"
 version = "0.1.0"
 dependencies = [
  "beam-proto",
+ "sha2",
  "thiserror",
  "tracing",
 ]
