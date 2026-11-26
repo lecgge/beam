@@ -78,7 +78,9 @@ pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
 
-pub use client::{BeamClient, ClientConfig, DiscoveryListener, FrameSink, PeerInfo};
+pub use client::{
+    BeamClient, ClientConfig, DiscoveryListener, FfiInputQueue, FfiSession, FrameSink, PeerInfo,
+};
 pub use error::{message, FfiError};
 
 // uniffi scaffolding 注册（proc-macro 模式）。

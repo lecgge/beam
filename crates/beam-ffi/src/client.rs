@@ -32,6 +32,7 @@
 // 这里用模块级 `deny` 把业务代码重新收紧。
 #![deny(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,8 +40,8 @@ use std::time::Duration;
 use beam_discovery::{DiscoveredHost, DiscoveryEvent};
 use beam_net::{NetConfig, NetEndpoint, TlsIdentity};
 use beam_pair::{Fingerprint, Identity, PairPayload, PeerVerifier, TrustStore};
-use beam_proto::StreamConfig;
-use beam_session::{PeerAddr, SessionEvent, SessionHandle};
+use beam_proto::{InputEvent, StreamConfig};
+use beam_session::{InputSource, PeerAddr, SessionEvent, SessionHandle};
 
 use crate::error::FfiError;
 
@@ -56,6 +57,141 @@ pub const TLS_SERVER_NAME: &str = "beam.local";
 /// 这个节拍只影响「取事件 / 收帧」的延迟，不影响吞吐
 /// （每次 `pump` 都会把已到达的帧一次性取完）。
 const PUMP_INTERVAL: Duration = Duration::from_millis(4);
+
+/// FFI 输入队列的容量上限。
+///
+/// 输入是实时数据：积压时丢**最旧**的一条（与 `beam-client` 的采集队列同策略）。
+const INPUT_QUEUE_CAPACITY: usize = 1024;
+
+/// 跨 FFI 的输入事件队列（Kotlin → 会话 `pump`）。
+///
+/// ## 线程模型（§3.12）
+///
+/// Kotlin 侧 `Session.sendInput` 可在任意线程调用，经 [`FfiInputQueue::submit`]
+/// 入队；会话推进线程在每次 `pump` 里通过 [`InputSource::poll_event`] 取走，
+/// 再写进 §5 的输入单向流（[`beam_session::Transport::send_input`]）。
+///
+/// 队列**有界**：积压到 [`INPUT_QUEUE_CAPACITY`] 时丢最旧的一条——
+/// 对实时输入来说，旧事件的时效性比新事件差。
+#[derive(Debug, Clone, Default)]
+pub struct FfiInputQueue {
+    /// 队列状态；`Arc` 让提交端（FFI）与读取端（会话）共享同一个队列。
+    state: Arc<Mutex<InputQueueState>>,
+}
+
+/// [`FfiInputQueue`] 的内部状态。
+#[derive(Debug, Default)]
+struct InputQueueState {
+    /// 待发送事件（FIFO）。
+    pending: VecDeque<InputEvent>,
+    /// 因队列满而丢弃的累计事件数。
+    dropped: u64,
+}
+
+impl FfiInputQueue {
+    /// 创建一个空队列。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 提交一个输入事件（任意线程可调用）。
+    ///
+    /// 队列满时丢**最旧**的事件并累加 [`FfiInputQueue::dropped`]。
+    pub fn submit(&self, event: InputEvent) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending.len() >= INPUT_QUEUE_CAPACITY {
+            state.pending.pop_front();
+            state.dropped = state.dropped.saturating_add(1);
+        }
+        state.pending.push_back(event);
+    }
+
+    /// 当前排队、尚未被会话取走的事件数。
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .len()
+    }
+
+    /// 队列是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 因队列满而丢弃的累计事件数。
+    pub fn dropped(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dropped
+    }
+}
+
+impl InputSource for FfiInputQueue {
+    fn poll_event(&self) -> Option<InputEvent> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .pop_front()
+    }
+}
+
+/// FFI 侧的会话句柄：会话句柄 + 输入队列提交端。
+///
+/// [`BeamClient::connect`] 返回它而不是裸的 [`SessionHandle`]：
+/// Kotlin 通过 [`FfiSession::send_input`] 把输入事件交给会话，
+/// 会话在 `pump` 时经 [`beam_session::Transport::send_input`] 真正发出。
+#[derive(Debug, Clone)]
+pub struct FfiSession {
+    /// 会话句柄（状态 / 事件 / 控制）。
+    handle: SessionHandle,
+    /// 输入队列的提交端（与会话共享同一个 `Arc`）。
+    input: FfiInputQueue,
+}
+
+impl FfiSession {
+    /// 组装一个 FFI 会话句柄。
+    pub(crate) fn new(handle: SessionHandle, input: FfiInputQueue) -> Self {
+        Self { handle, input }
+    }
+
+    /// 提交一个输入事件（任意线程可调用）。
+    ///
+    /// 事件先进入 [`FfiInputQueue`]；会话在 `Streaming` 态的 `pump` 里取走并发送。
+    /// 不在串流态时事件会留在队列里（队列满则丢最旧）。
+    pub fn send_input(&self, event: InputEvent) {
+        self.input.submit(event);
+    }
+
+    /// 请求对端补发 IDR（§4.1「重连后主机发 IDR」）。
+    pub fn request_idr(&self) -> Result<(), beam_session::SessionError> {
+        self.handle.request_idr()
+    }
+
+    /// 更新串流配置（§3.9 `update`）：真的下发 `ControlMsg::StreamConfig`。
+    pub fn update(&self, config: StreamConfig) -> Result<(), beam_session::SessionError> {
+        self.handle.update(config)
+    }
+
+    /// 底层的会话句柄。
+    pub fn handle(&self) -> &SessionHandle {
+        &self.handle
+    }
+}
+
+impl std::ops::Deref for FfiSession {
+    type Target = SessionHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
 
 /// 客户端配置（§3.12 `BeamClient::new(config)`）。
 #[derive(Debug, Clone, Default)]
@@ -364,7 +500,7 @@ impl BeamClient {
         peer: PeerInfo,
         cfg: StreamConfig,
         sink: Box<dyn FrameSink>,
-    ) -> Result<SessionHandle, FfiError> {
+    ) -> Result<FfiSession, FfiError> {
         let pinned = pinned_fingerprint(&peer.fingerprint)?;
         let verifier: Arc<dyn PeerVerifier> = Arc::new(ClientPeerVerifier {
             trust: self.trust.clone(),
@@ -394,7 +530,7 @@ impl BeamClient {
         cfg: StreamConfig,
         sink: Box<dyn FrameSink>,
         factory: Box<dyn beam_session::TransportFactory>,
-    ) -> Result<SessionHandle, FfiError> {
+    ) -> Result<FfiSession, FfiError> {
         // sink 有两个使用方：会话帧（消费者）与会话事件（后台线程）。
         // 用一把锁共享同一个 sink，保证帧与事件不会并发进入回调。
         let sink = Arc::new(Mutex::new(sink));
@@ -406,12 +542,13 @@ impl BeamClient {
             stream: cfg,
             ..beam_session::ClientSessionConfig::default()
         };
+        // §3.8：Android 输入由 `core-input` 采集后经 uniffi 的
+        // `Session::send_input` 提交到这条队列；会话 `pump` 时再写进输入单向流。
+        let input = FfiInputQueue::new();
         let deps = beam_session::ClientDeps {
             consumer: Some(consumer),
             transport: Some(factory),
-            // §3.8：Android 侧的输入由 `core-input` 采集后经 uniffi 上报，
-            // 不走本 crate 的 `InputSource` ⇒ 这里不装输入源。
-            input: None,
+            input: Some(Arc::new(input.clone())),
         };
         let handle =
             beam_session::ClientSession::connect_with(peer.to_peer_addr(), session_cfg, deps);
@@ -422,7 +559,7 @@ impl BeamClient {
             });
         }
         spawn_session_worker(handle.clone(), Arc::clone(&sink))?;
-        Ok(handle)
+        Ok(FfiSession::new(handle, input))
     }
 
     /// 组装网络参数（§3.2）。
@@ -547,10 +684,11 @@ mod tests {
         }
     }
 
-    /// 可脚本化的假传输：控制消息进队列，发出的控制消息进共享日志。
+    /// 可脚本化的假传输：控制消息进队列，发出的控制消息 / 输入事件进共享日志。
     struct FakeTransport {
         inbound: VecDeque<Result<ControlMsg, SessionError>>,
         sent: Arc<Mutex<Vec<ControlMsg>>>,
+        inputs: Arc<Mutex<Vec<beam_proto::InputEvent>>>,
         frames: VecDeque<EncodedFrame>,
     }
 
@@ -559,6 +697,7 @@ mod tests {
             Self {
                 inbound: VecDeque::new(),
                 sent: Arc::new(Mutex::new(Vec::new())),
+                inputs: Arc::new(Mutex::new(Vec::new())),
                 frames: VecDeque::new(),
             }
         }
@@ -580,7 +719,8 @@ mod tests {
             Ok(())
         }
 
-        fn send_input(&mut self, _ev: beam_proto::InputEvent) -> Result<(), SessionError> {
+        fn send_input(&mut self, ev: beam_proto::InputEvent) -> Result<(), SessionError> {
+            self.inputs.lock().expect("锁").push(ev);
             Ok(())
         }
 
@@ -714,6 +854,115 @@ mod tests {
         assert_eq!(caps.codecs, vec![beam_proto::CodecKind::Hevc]);
 
         handle.stop();
+    }
+
+    /// T-A1：Kotlin 提交的输入事件必须经会话 `pump` 真的走到
+    /// `Transport::send_input`，而不是停在队列里。
+    #[test]
+    fn submitted_input_reaches_transport_on_pump() {
+        use beam_proto::{InputEvent, KeyAction};
+
+        let client = BeamClient::new(ClientConfig::default()).expect("应当能创建");
+        let mut transport = FakeTransport::new();
+        transport.inbound.push_back(Ok(hello_ack()));
+        let inputs = Arc::clone(&transport.inputs);
+        let session = client
+            .connect_with_transport(
+                peer(),
+                StreamConfig::default(),
+                Box::new(NoopSink),
+                Box::new(FakeFactory {
+                    transport: Some(Box::new(transport)),
+                }),
+            )
+            .expect("应当能连上");
+
+        // 等会话进入串流态（`pump_input` 只在 `Streaming` 时回传输入）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.state() != beam_session::SessionState::Streaming
+            && std::time::Instant::now() < deadline
+        {
+            let _ = session.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(session.state(), beam_session::SessionState::Streaming);
+
+        let event = InputEvent::Key {
+            code: 0x04,
+            action: KeyAction::Down,
+        };
+        session.send_input(event.clone());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while inputs.lock().expect("锁").is_empty() && std::time::Instant::now() < deadline {
+            let _ = session.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            *inputs.lock().expect("锁"),
+            vec![event],
+            "提交的输入事件必须原样送到 Transport::send_input"
+        );
+
+        session.stop();
+    }
+
+    /// T-A1 / T-A2：`FfiSession` 的请求 IDR 与配置更新必须真的下发控制消息。
+    #[test]
+    fn ffi_session_control_methods_reach_transport() {
+        let client = BeamClient::new(ClientConfig::default()).expect("应当能创建");
+        let transport = FakeTransport::new();
+        let sent = Arc::clone(&transport.sent);
+        let session = client
+            .connect_with_transport(
+                peer(),
+                StreamConfig::default(),
+                Box::new(NoopSink),
+                Box::new(FakeFactory {
+                    transport: Some(Box::new(transport)),
+                }),
+            )
+            .expect("应当能连上");
+
+        session.request_idr().expect("应当能请求 IDR");
+        session
+            .update(StreamConfig {
+                fps: 144,
+                ..StreamConfig::default()
+            })
+            .expect("应当能更新配置");
+
+        let log = sent.lock().expect("锁").clone();
+        assert!(
+            log.iter().any(|m| matches!(m, ControlMsg::RequestIdr)),
+            "request_idr 必须发出 ControlMsg::RequestIdr"
+        );
+        assert!(
+            log.iter()
+                .any(|m| matches!(m, ControlMsg::StreamConfig(cfg) if cfg.fps == 144)),
+            "update 必须发出 ControlMsg::StreamConfig"
+        );
+
+        session.stop();
+    }
+
+    /// §3.8 输入队列：有界、丢最旧、跨线程共享。
+    #[test]
+    fn ffi_input_queue_is_bounded_and_shared() {
+        let queue = FfiInputQueue::new();
+        let clone = queue.clone();
+        for i in 0..(INPUT_QUEUE_CAPACITY + 2) {
+            clone.submit(beam_proto::InputEvent::MouseMove { x: i as i32, y: 0 });
+        }
+        assert_eq!(queue.len(), INPUT_QUEUE_CAPACITY);
+        assert_eq!(queue.dropped(), 2);
+        // 最旧的两条被丢掉了。
+        assert_eq!(
+            queue.poll_event(),
+            Some(beam_proto::InputEvent::MouseMove { x: 2, y: 0 })
+        );
+        assert!(!queue.is_empty());
+        assert_eq!(queue.len(), INPUT_QUEUE_CAPACITY - 1);
     }
 
     /// `FrameSink::on_frame` 必须真的被调用，且参数原样送达。

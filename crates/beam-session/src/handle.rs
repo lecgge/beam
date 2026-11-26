@@ -43,6 +43,11 @@ pub(crate) trait SessionRunner: Send {
     ///
     /// 默认实现什么都不做；客户端据此把新配置下发给主机。
     fn on_update(&mut self, _config: &StreamConfig) {}
+    /// 对端被要求补发一个 IDR 关键帧（§4.1「重连后主机发 IDR」）。
+    ///
+    /// 默认实现什么都不做；客户端据此通过控制通道发出
+    /// [`beam_proto::ControlMsg::RequestIdr`]。
+    fn on_request_idr(&mut self) {}
     /// 会话被主动结束（§3.9 `SessionHandle::stop`）。
     ///
     /// 默认实现什么都不做；据此发送 `Bye` 并释放传输。
@@ -297,6 +302,28 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// 请求对端补发一个 IDR 关键帧（§4.1「重连后主机发 IDR」）。
+    ///
+    /// 客户端据此通过控制通道发出 [`beam_proto::ControlMsg::RequestIdr`]；
+    /// 尚未建链（没有传输）时运行体会安全忽略——请求不是错误，
+    /// 真正需要时（例如首帧不是关键帧）下一帧还会再触发。
+    ///
+    /// 会话已结束后返回 [`SessionError::SessionClosed`]（`E9004`）。
+    pub fn request_idr(&self) -> Result<(), SessionError> {
+        if self.is_stopped() {
+            return Err(SessionError::SessionClosed);
+        }
+        let mut guard = self
+            .inner
+            .runner
+            .lock()
+            .map_err(|_| SessionError::SessionClosed)?;
+        if let Some(runner) = guard.as_mut() {
+            runner.on_request_idr();
+        }
+        Ok(())
+    }
+
     /// 当前串流配置。
     pub fn config(&self) -> StreamConfig {
         self.inner
@@ -448,5 +475,13 @@ mod tests {
         assert!(h.is_stopped());
         assert_eq!(h.state(), SessionState::Closed);
         assert_eq!(h.update(cfg).unwrap_err().code(), 9004);
+    }
+
+    #[test]
+    fn request_idr_after_stop_is_rejected() {
+        let h = handle();
+        h.request_idr().expect("运行体未注入时请求 IDR 也应成功");
+        h.stop();
+        assert_eq!(h.request_idr().unwrap_err().code(), 9004);
     }
 }

@@ -17,7 +17,12 @@
 //! | `data class SessionSummary` | [`SessionSummary`] | 会话汇总（§3.9） |
 //! | `sealed class SessionEvent` | [`SessionEvent`] | 控制面事件 |
 //! | `enum SessionState` | [`SessionState`] | 会话状态（§3.9） |
+//! | `sealed class InputEvent` | [`InputEvent`] | 输入事件（`Session.sendInput` 载荷） |
 //! | `class Session` | [`Session`] | 会话句柄 |
+//!
+//! `Session` 在 `state` / `stop` 之外还导出 `send_input` / `request_idr` / `update`：
+//! 输入事件经 FFI 输入队列进入会话，在 `pump` 时由
+//! `Transport::send_input` 真正发往主机（§3.8 / §5 输入单向流）。
 //!
 //! ## 与 Rust 内部类型的映射
 //!
@@ -49,16 +54,19 @@
 use std::sync::Arc;
 
 use beam_discovery::DiscoveredHost as CoreDiscoveredHost;
-use beam_proto::{CodecKind, StatsReport, StreamConfig as CoreStreamConfig};
+use beam_proto::{
+    ButtonAction, CodecKind, InputEvent as CoreInputEvent, KeyAction,
+    MouseButton as CoreMouseButton, StatsReport, StreamConfig as CoreStreamConfig,
+};
 use beam_session::{
-    ReconnectingInfo as CoreReconnectingInfo, SessionEvent as CoreSessionEvent, SessionHandle,
+    ReconnectingInfo as CoreReconnectingInfo, SessionEvent as CoreSessionEvent,
     SessionState as CoreSessionState, SessionSummary as CoreSessionSummary,
 };
 
 use crate::client::{
     BeamClient as CoreClient, ClientConfig as CoreClientConfig,
-    DiscoveryListener as CoreDiscoveryListener, FrameSink as CoreFrameSink,
-    PeerInfo as CorePeerInfo,
+    DiscoveryListener as CoreDiscoveryListener, FfiSession as CoreFfiSession,
+    FrameSink as CoreFrameSink, PeerInfo as CorePeerInfo,
 };
 use crate::error::{message as error_text, FfiError as CoreFfiError};
 
@@ -98,6 +106,13 @@ pub enum BeamError {
     /// `E14005`：功能未启用或参数不受支持。
     #[error("E14005: 当前平台不支持该功能")]
     Unsupported,
+
+    /// `E14006`：会话控制失败（会话已关闭 / 控制通道不可用）。
+    #[error("E14006: 会话控制失败: {reason}")]
+    ControlFailed {
+        /// 原因，仅用于日志。
+        reason: String,
+    },
 }
 
 impl From<CoreFfiError> for BeamError {
@@ -541,6 +556,386 @@ impl SessionEvent {
     }
 }
 
+/// 输入事件（§3.8；Kotlin `Session.sendInput` 的载荷）。
+///
+/// ## 形状契约
+///
+/// 变体名与字段和 Android `:core-net` 的 `InputEvent.kt` /
+/// `NativeBeamBridge.buildInputEvent` 一一对应（uniffi 生成 Kotlin 的
+/// `sealed class InputEvent` 与嵌套 data class）。`timestampUs` 等 Kotlin
+/// 模型字段在这里保留同名（snake_case 字段生成 camelCase accessor），
+/// 由 [`InputEvent::to_core_events`] 转成 `beam_proto::InputEvent`。
+///
+/// 协议层没有时间戳、触点 id、压力与重复标志，转换时按注释忽略。
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum InputEvent {
+    /// 键盘按键。
+    Key {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 可读的 HID 用法名（`KeyA` / `ArrowUp` / `Enter` …）。
+        ///
+        /// 取值见 `android/core-input/.../AndroidKeys.kt`；转换时映射成
+        /// USB HID 用法 ID，映射不上的按决策 S6 丢弃。
+        code: String,
+        /// 是否按下（`true` = `KeyAction::Down`）。
+        pressed: bool,
+        /// 是否是自动重复；协议层没有该标志，转换时忽略。
+        repeat: bool,
+    },
+    /// 指针移动。
+    ///
+    /// 协议层 `MouseMove{x,y}` 是**归一化绝对坐标**（`0..=65535`）；
+    /// Kotlin 模型的 `dx` / `dy` 与 [`InputEvent::Touch`] 的归一化坐标同口径。
+    MouseMove {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 归一化横坐标（0.0–1.0）。
+        dx: f32,
+        /// 归一化纵坐标（0.0–1.0）。
+        dy: f32,
+    },
+    /// 鼠标按键。
+    MouseButton {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 按键编号：Android `MotionEvent.BUTTON_*`
+        /// （1 主键 / 2 右键 / 4 中键 / 8 侧键 1 / 16 侧键 2）。
+        button: i32,
+        /// 是否按下（`true` = `ButtonAction::Press`）。
+        pressed: bool,
+    },
+    /// 滚轮。
+    MouseWheel {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 水平滚动量（刻度，1.0 = 一格）；协议侧用 Q16.16。
+        delta_x: f32,
+        /// 垂直滚动量（刻度，1.0 = 一格）；协议侧用 Q16.16。
+        delta_y: f32,
+    },
+    /// 触摸（Android 端的主输入通道）。
+    ///
+    /// 协议层没有 Touch 变体：`DOWN` 映射成「移动到归一化坐标 + 左键按下」，
+    /// `MOVE` 映射成移动，`UP` / `CANCEL` 释放左键（抬手前先移动到位）。
+    /// 多指触控的 `pointer_id` 在协议层没有表达，转换时忽略。
+    Touch {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 触点 id；协议层没有该字段，转换时忽略。
+        pointer_id: i32,
+        /// 触控动作名：`DOWN` / `MOVE` / `UP` / `CANCEL`。
+        action: String,
+        /// 相对视图的 X（像素）；协议层用归一化坐标，转换时忽略。
+        x: f32,
+        /// 相对视图的 Y（像素）；协议层用归一化坐标，转换时忽略。
+        y: f32,
+        /// 归一化横坐标（0.0–1.0）。
+        normalized_x: f32,
+        /// 归一化纵坐标（0.0–1.0）。
+        normalized_y: f32,
+        /// 压力（0.0–1.0）；协议层没有该字段，转换时忽略。
+        pressure: f32,
+    },
+    /// 手柄按键。
+    GamepadButton {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 按键名（`A` / `B` / `X` / `Y` / `DPAD_UP` … / `START` / `BACK`）。
+        button: String,
+        /// 是否按下（`true` = `ButtonAction::Press`）。
+        pressed: bool,
+    },
+    /// 手柄摇杆 / 扳机。
+    GamepadAxis {
+        /// 事件时间戳（单调时钟微秒）；协议层没有该字段，转换时忽略。
+        timestamp_us: i64,
+        /// 轴名（`LEFT_X` / `LEFT_Y` / `RIGHT_X` / `RIGHT_Y` /
+        /// `TRIGGER_LEFT` / `TRIGGER_RIGHT`）。
+        axis: String,
+        /// 轴值（-1.0–1.0，向上/向右为正）；协议侧用 Q15。
+        value: f32,
+    },
+}
+
+impl InputEvent {
+    /// 转成协议层事件（`beam_proto::InputEvent`）。
+    ///
+    /// 一个 Kotlin 事件可能展开成多条协议事件（触摸 `DOWN` / `UP`）。
+    /// **不会 panic**：无法映射的键码 / 动作按决策 S6 丢弃并返回空列表。
+    pub fn to_core_events(&self) -> Vec<CoreInputEvent> {
+        match self {
+            Self::Key { code, pressed, .. } => {
+                let Some(hid) = hid_usage(code) else {
+                    // 决策 S6：Android 的浏览器/系统键在 HID Keyboard page 没有
+                    // usage，不扩协议、不 panic，真实地丢弃这一个键。
+                    tracing::debug!(key = code.as_str(), "按键没有对应的 HID 用法,丢弃");
+                    return Vec::new();
+                };
+                vec![CoreInputEvent::Key {
+                    code: hid,
+                    action: key_action(*pressed),
+                }]
+            }
+            Self::MouseMove { dx, dy, .. } => vec![CoreInputEvent::MouseMove {
+                x: normalized_to_q16(*dx),
+                y: normalized_to_q16(*dy),
+            }],
+            Self::MouseButton {
+                button, pressed, ..
+            } => {
+                let Some(button) = mouse_button(*button) else {
+                    tracing::debug!(button, "未知的鼠标按键编号,丢弃");
+                    return Vec::new();
+                };
+                vec![CoreInputEvent::MouseButton {
+                    button,
+                    action: button_action(*pressed),
+                }]
+            }
+            Self::MouseWheel {
+                delta_x, delta_y, ..
+            } => {
+                let dx = notches_to_q16(*delta_x);
+                let dy = notches_to_q16(*delta_y);
+                if dx == 0 && dy == 0 {
+                    Vec::new()
+                } else {
+                    vec![CoreInputEvent::Scroll { dx, dy }]
+                }
+            }
+            Self::Touch {
+                action,
+                normalized_x,
+                normalized_y,
+                ..
+            } => {
+                let x = normalized_to_q16(*normalized_x);
+                let y = normalized_to_q16(*normalized_y);
+                match action.as_str() {
+                    "DOWN" => vec![
+                        CoreInputEvent::MouseMove { x, y },
+                        CoreInputEvent::MouseButton {
+                            button: CoreMouseButton::Left,
+                            action: ButtonAction::Press,
+                        },
+                    ],
+                    "MOVE" => vec![CoreInputEvent::MouseMove { x, y }],
+                    "UP" => vec![
+                        CoreInputEvent::MouseMove { x, y },
+                        CoreInputEvent::MouseButton {
+                            button: CoreMouseButton::Left,
+                            action: ButtonAction::Release,
+                        },
+                    ],
+                    "CANCEL" => vec![CoreInputEvent::MouseButton {
+                        button: CoreMouseButton::Left,
+                        action: ButtonAction::Release,
+                    }],
+                    other => {
+                        tracing::debug!(action = other, "未知的触控动作,丢弃");
+                        Vec::new()
+                    }
+                }
+            }
+            Self::GamepadButton {
+                button, pressed, ..
+            } => {
+                let Some(button) = gamepad_button(button) else {
+                    tracing::debug!(button = button.as_str(), "未知的手柄按键,丢弃");
+                    return Vec::new();
+                };
+                vec![CoreInputEvent::GamepadButton {
+                    slot: 0,
+                    button,
+                    action: button_action(*pressed),
+                }]
+            }
+            Self::GamepadAxis { axis, value, .. } => {
+                let Some(axis) = gamepad_axis(axis) else {
+                    tracing::debug!(axis = axis.as_str(), "未知的手柄轴,丢弃");
+                    return Vec::new();
+                };
+                vec![CoreInputEvent::GamepadAxis {
+                    slot: 0,
+                    axis,
+                    value: axis_to_q15(*value),
+                }]
+            }
+        }
+    }
+}
+
+/// 按下 / 抬起 → [`KeyAction`]。
+fn key_action(pressed: bool) -> KeyAction {
+    if pressed {
+        KeyAction::Down
+    } else {
+        KeyAction::Up
+    }
+}
+
+/// 按下 / 抬起 → [`ButtonAction`]。
+fn button_action(pressed: bool) -> ButtonAction {
+    if pressed {
+        ButtonAction::Press
+    } else {
+        ButtonAction::Release
+    }
+}
+
+/// 归一化坐标（0.0–1.0）→ 协议侧的 `0..=65535`。
+///
+/// `NaN` 按 0 处理（Rust 的浮点转整数不会 panic，这里把语义写明）。
+fn normalized_to_q16(value: f32) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    (value.clamp(0.0, 1.0) * 65535.0).round() as i32
+}
+
+/// 滚轮刻度 → Q16.16（整数部分 = 刻度，决策 S7）。
+fn notches_to_q16(value: f32) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    // 先夹到一个不可能溢出的刻度范围，再转 Q16.16。
+    let notches = value.clamp(-32_767.0, 32_767.0);
+    (notches * 65_536.0) as i32
+}
+
+/// 摇杆 / 扳机（-1.0–1.0）→ Q15（`-32768..=32767`）。
+fn axis_to_q15(value: f32) -> i16 {
+    if value.is_nan() {
+        return 0;
+    }
+    let scaled = (value.clamp(-1.0, 1.0) * 32_768.0).round();
+    scaled.clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Android `MotionEvent.BUTTON_*` 编号 → 协议层鼠标按键。
+fn mouse_button(button: i32) -> Option<CoreMouseButton> {
+    match button {
+        // MotionEvent.BUTTON_PRIMARY
+        1 => Some(CoreMouseButton::Left),
+        // MotionEvent.BUTTON_SECONDARY
+        2 => Some(CoreMouseButton::Right),
+        // MotionEvent.BUTTON_TERTIARY
+        4 => Some(CoreMouseButton::Middle),
+        // MotionEvent.BUTTON_BACK
+        8 => Some(CoreMouseButton::X1),
+        // MotionEvent.BUTTON_FORWARD
+        16 => Some(CoreMouseButton::X2),
+        _ => None,
+    }
+}
+
+/// 手柄按键名 → 协议层按键编号。
+///
+/// 编号按 Android `:core-net` 的 `GamepadButton` 枚举顺序固定
+/// （Xbox 布局：`A`=0 … `BACK`=13），是两侧共用的线上口径。
+fn gamepad_button(button: &str) -> Option<u8> {
+    match button {
+        "A" => Some(0),
+        "B" => Some(1),
+        "X" => Some(2),
+        "Y" => Some(3),
+        "DPAD_UP" => Some(4),
+        "DPAD_DOWN" => Some(5),
+        "DPAD_LEFT" => Some(6),
+        "DPAD_RIGHT" => Some(7),
+        "LEFT_SHOULDER" => Some(8),
+        "RIGHT_SHOULDER" => Some(9),
+        "LEFT_STICK" => Some(10),
+        "RIGHT_STICK" => Some(11),
+        "START" => Some(12),
+        "BACK" => Some(13),
+        _ => None,
+    }
+}
+
+/// 手柄轴名 → 协议层轴编号（XInput 顺序：左 X/Y、右 X/Y、左/右扳机）。
+fn gamepad_axis(axis: &str) -> Option<u8> {
+    match axis {
+        "LEFT_X" => Some(0),
+        "LEFT_Y" => Some(1),
+        "RIGHT_X" => Some(2),
+        "RIGHT_Y" => Some(3),
+        "TRIGGER_LEFT" => Some(4),
+        "TRIGGER_RIGHT" => Some(5),
+        _ => None,
+    }
+}
+
+/// 可读的 HID 用法名 → USB HID Keyboard/Keypad usage ID。
+///
+/// 只覆盖 `android/core-input/.../AndroidKeys.kt` 会产出的名字；
+/// 没有对应 usage 的名字（`BrowserBack` / `BrowserHome` / `ContextMenu`）
+/// 返回 `None`，由调用方按决策 S6 丢弃。
+fn hid_usage(code: &str) -> Option<u16> {
+    match code {
+        "ArrowUp" => Some(0x52),
+        "ArrowDown" => Some(0x51),
+        "ArrowLeft" => Some(0x4F),
+        "ArrowRight" => Some(0x4E),
+        "Enter" => Some(0x28),
+        "Escape" => Some(0x29),
+        "Backspace" => Some(0x2A),
+        "Delete" => Some(0x4B),
+        "Tab" => Some(0x2B),
+        "Space" => Some(0x2C),
+        "KeyA" => Some(0x04),
+        "KeyB" => Some(0x05),
+        "KeyC" => Some(0x06),
+        "KeyD" => Some(0x07),
+        "KeyE" => Some(0x08),
+        "KeyF" => Some(0x09),
+        "KeyG" => Some(0x0A),
+        "KeyH" => Some(0x0B),
+        "KeyI" => Some(0x0C),
+        "KeyJ" => Some(0x0D),
+        "KeyK" => Some(0x0E),
+        "KeyL" => Some(0x0F),
+        "KeyM" => Some(0x10),
+        "KeyN" => Some(0x11),
+        "KeyO" => Some(0x12),
+        "KeyP" => Some(0x13),
+        "KeyQ" => Some(0x14),
+        "KeyR" => Some(0x15),
+        "KeyS" => Some(0x16),
+        "KeyT" => Some(0x17),
+        "KeyU" => Some(0x18),
+        "KeyV" => Some(0x19),
+        "KeyW" => Some(0x1A),
+        "KeyX" => Some(0x1B),
+        "KeyY" => Some(0x1C),
+        "KeyZ" => Some(0x1D),
+        "Digit1" => Some(0x1E),
+        "Digit2" => Some(0x1F),
+        "Digit3" => Some(0x20),
+        "Digit4" => Some(0x21),
+        "Digit5" => Some(0x22),
+        "Digit6" => Some(0x23),
+        "Digit7" => Some(0x24),
+        "Digit8" => Some(0x25),
+        "Digit9" => Some(0x26),
+        "Digit0" => Some(0x27),
+        "F1" => Some(0x3A),
+        "F2" => Some(0x3B),
+        "F3" => Some(0x3C),
+        "F4" => Some(0x3D),
+        "F5" => Some(0x3E),
+        "F6" => Some(0x3F),
+        "F7" => Some(0x40),
+        "F8" => Some(0x41),
+        "F9" => Some(0x42),
+        "F10" => Some(0x43),
+        "F11" => Some(0x44),
+        "F12" => Some(0x45),
+        _ => None,
+    }
+}
+
 /// 帧 / 事件回调（§3.12 `callback interface FrameSink`）。
 ///
 /// **帧数据是编码码流**（H.264 / HEVC / AV1）：解码在 Kotlin 侧做
@@ -633,7 +1028,7 @@ impl BeamClient {
 /// 会话句柄（§3.9）。
 #[derive(uniffi::Object)]
 pub struct Session {
-    core: SessionHandle,
+    core: CoreFfiSession,
 }
 
 #[uniffi::export]
@@ -641,6 +1036,43 @@ impl Session {
     /// 当前会话状态。
     pub fn state(&self) -> SessionState {
         SessionState::from_core(self.core.state())
+    }
+
+    /// 提交一个输入事件（§3.8 / §3.12 `Session.sendInput`）。
+    ///
+    /// 事件先进入 FFI 输入队列，会话在 `pump` 时经
+    /// `Transport::send_input` 真正发给主机。
+    ///
+    /// 无法映射的键码 / 动作按决策 S6 **如实丢弃**（不 panic、不报错）：
+    /// 一个键映射不上不该打断整条输入流。
+    pub fn send_input(&self, event: InputEvent) -> Result<(), BeamError> {
+        for core_event in event.to_core_events() {
+            self.core.send_input(core_event);
+        }
+        Ok(())
+    }
+
+    /// 请求主机补发一个 IDR 关键帧（§4.1「重连后主机发 IDR」）。
+    ///
+    /// 会话已结束时请求没有意义：错误只记日志，不向 Kotlin 抛异常。
+    pub fn request_idr(&self) {
+        if let Err(err) = self.core.request_idr() {
+            tracing::debug!(reason = %err, "请求 IDR 失败");
+        }
+    }
+
+    /// 更新串流配置（§3.9 `update`）。
+    ///
+    /// 配置经控制通道下发为 `ControlMsg::StreamConfig`，真的在主机侧生效。
+    /// 配置非法时返回 [`BeamError::InvalidPayload`]，会话已关闭时返回
+    /// [`BeamError::ControlFailed`]。
+    pub fn update(&self, cfg: StreamCfg) -> Result<(), BeamError> {
+        let core_cfg = cfg.to_core()?;
+        self.core
+            .update(core_cfg)
+            .map_err(|err| BeamError::ControlFailed {
+                reason: err.to_string(),
+            })
     }
 
     /// 当前的重连信息；**不在**重连态时返回 `None`（§4.1）。
@@ -869,5 +1301,214 @@ mod tests {
         assert_eq!(host.platform, "windows");
         assert_eq!(host.address, "192.168.1.10");
         assert_eq!(host.port, 4827);
+    }
+
+    /// `ffi::InputEvent::Key` → USB HID 用法 ID。
+    #[test]
+    fn input_key_maps_to_hid_usage() {
+        let down = InputEvent::Key {
+            timestamp_us: 1,
+            code: "KeyA".to_string(),
+            pressed: true,
+            repeat: false,
+        };
+        assert_eq!(
+            down.to_core_events(),
+            vec![CoreInputEvent::Key {
+                code: 0x04,
+                action: KeyAction::Down,
+            }]
+        );
+
+        let up = InputEvent::Key {
+            timestamp_us: 2,
+            code: "ArrowUp".to_string(),
+            pressed: false,
+            repeat: false,
+        };
+        assert_eq!(
+            up.to_core_events(),
+            vec![CoreInputEvent::Key {
+                code: 0x52,
+                action: KeyAction::Up,
+            }]
+        );
+
+        let digit = InputEvent::Key {
+            timestamp_us: 3,
+            code: "Digit0".to_string(),
+            pressed: true,
+            repeat: false,
+        };
+        assert_eq!(
+            digit.to_core_events(),
+            vec![CoreInputEvent::Key {
+                code: 0x27,
+                action: KeyAction::Down,
+            }]
+        );
+    }
+
+    /// 决策 S6：没有 HID usage 的键**如实丢弃**，不 panic、不中断整条流。
+    #[test]
+    fn unmappable_key_is_dropped() {
+        for code in ["BrowserBack", "BrowserHome", "ContextMenu", "KeyÖ"] {
+            let event = InputEvent::Key {
+                timestamp_us: 1,
+                code: code.to_string(),
+                pressed: true,
+                repeat: false,
+            };
+            assert!(
+                event.to_core_events().is_empty(),
+                "{code} 没有 HID 用法，必须丢弃"
+            );
+        }
+    }
+
+    /// `ffi::InputEvent::{MouseMove, MouseButton, MouseWheel}` 的字段映射。
+    #[test]
+    fn input_mouse_events_map_to_protocol() {
+        let mov = InputEvent::MouseMove {
+            timestamp_us: 1,
+            dx: 0.5,
+            dy: 0.0,
+        };
+        assert_eq!(
+            mov.to_core_events(),
+            vec![CoreInputEvent::MouseMove { x: 32_768, y: 0 }]
+        );
+
+        let press = InputEvent::MouseButton {
+            timestamp_us: 2,
+            button: 1,
+            pressed: true,
+        };
+        assert_eq!(
+            press.to_core_events(),
+            vec![CoreInputEvent::MouseButton {
+                button: CoreMouseButton::Left,
+                action: ButtonAction::Press,
+            }]
+        );
+
+        let middle = InputEvent::MouseButton {
+            timestamp_us: 3,
+            button: 4,
+            pressed: false,
+        };
+        assert_eq!(
+            middle.to_core_events(),
+            vec![CoreInputEvent::MouseButton {
+                button: CoreMouseButton::Middle,
+                action: ButtonAction::Release,
+            }]
+        );
+
+        let wheel = InputEvent::MouseWheel {
+            timestamp_us: 4,
+            delta_x: 0.0,
+            delta_y: 1.0,
+        };
+        assert_eq!(
+            wheel.to_core_events(),
+            vec![CoreInputEvent::Scroll { dx: 0, dy: 65_536 }]
+        );
+    }
+
+    /// 触摸没有协议变体：按下 / 抬起展开成「移动 + 左键动作」。
+    #[test]
+    fn input_touch_maps_to_move_and_button() {
+        let base = |action: &str| InputEvent::Touch {
+            timestamp_us: 1,
+            pointer_id: 0,
+            action: action.to_string(),
+            x: 10.0,
+            y: 20.0,
+            normalized_x: 0.25,
+            normalized_y: 1.0,
+            pressure: 1.0,
+        };
+
+        assert_eq!(
+            base("DOWN").to_core_events(),
+            vec![
+                CoreInputEvent::MouseMove {
+                    x: 16_384,
+                    y: 65_535
+                },
+                CoreInputEvent::MouseButton {
+                    button: CoreMouseButton::Left,
+                    action: ButtonAction::Press,
+                },
+            ]
+        );
+        assert_eq!(
+            base("MOVE").to_core_events(),
+            vec![CoreInputEvent::MouseMove {
+                x: 16_384,
+                y: 65_535
+            }]
+        );
+        assert_eq!(
+            base("UP").to_core_events(),
+            vec![
+                CoreInputEvent::MouseMove {
+                    x: 16_384,
+                    y: 65_535
+                },
+                CoreInputEvent::MouseButton {
+                    button: CoreMouseButton::Left,
+                    action: ButtonAction::Release,
+                },
+            ]
+        );
+        assert_eq!(
+            base("CANCEL").to_core_events(),
+            vec![CoreInputEvent::MouseButton {
+                button: CoreMouseButton::Left,
+                action: ButtonAction::Release,
+            }]
+        );
+        assert!(base("PINCH").to_core_events().is_empty());
+    }
+
+    /// 手柄按键 / 轴映射到固定编号（slot 0），轴值量化成 Q15。
+    #[test]
+    fn input_gamepad_maps_to_slot_zero() {
+        let button = InputEvent::GamepadButton {
+            timestamp_us: 1,
+            button: "A".to_string(),
+            pressed: true,
+        };
+        assert_eq!(
+            button.to_core_events(),
+            vec![CoreInputEvent::GamepadButton {
+                slot: 0,
+                button: 0,
+                action: ButtonAction::Press,
+            }]
+        );
+
+        let axis = InputEvent::GamepadAxis {
+            timestamp_us: 2,
+            axis: "LEFT_Y".to_string(),
+            value: -1.0,
+        };
+        assert_eq!(
+            axis.to_core_events(),
+            vec![CoreInputEvent::GamepadAxis {
+                slot: 0,
+                axis: 1,
+                value: -32_768,
+            }]
+        );
+
+        let unknown = InputEvent::GamepadAxis {
+            timestamp_us: 3,
+            axis: "NOPE".to_string(),
+            value: 0.0,
+        };
+        assert!(unknown.to_core_events().is_empty());
     }
 }

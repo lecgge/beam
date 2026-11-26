@@ -985,6 +985,13 @@ impl SessionRunner for ClientRunner {
         self.send_control(ControlMsg::StreamConfig(config.clone()));
     }
 
+    fn on_request_idr(&mut self) {
+        // §4.1「重连后主机发 IDR」：经控制通道请主机补一个关键帧。
+        // 还没建链时 `send_control` 会安全地空转（`transport` 为 `None`），
+        // 与 `on_update` 的处理方式一致。
+        self.send_control(ControlMsg::RequestIdr);
+    }
+
     fn on_stop(&mut self) {
         // 同 `SessionInput::Stop`：保留传输直到会话彻底释放，
         // 否则 QUIC 连接会先于 `Bye` 关闭。
@@ -1476,6 +1483,28 @@ mod tests {
                 .any(|m| matches!(m, ControlMsg::StreamConfig(c) if c.fps == 144)),
             "update 必须下发 StreamConfig"
         );
+    }
+
+    /// §4.1「重连后主机发 IDR」：`SessionHandle::request_idr` 必须真的下发控制消息。
+    #[test]
+    fn request_idr_sends_control_message() {
+        let (handle, sent) = session_with(FakeTransport::new());
+        handle.request_idr().expect("应当能请求 IDR");
+        let log = sent.lock().expect("锁").clone();
+        assert!(
+            log.iter().any(|m| matches!(m, ControlMsg::RequestIdr)),
+            "request_idr 必须发出 ControlMsg::RequestIdr"
+        );
+    }
+
+    /// 尚未建链 / 未连接时请求 IDR 是**安全忽略**，不是错误。
+    #[test]
+    fn request_idr_without_transport_is_ignored() {
+        let handle = ClientSession::connect(peer(), ClientSessionConfig::default());
+        assert_eq!(handle.state(), SessionState::Idle);
+        handle
+            .request_idr()
+            .expect("没有传输时请求 IDR 应当安全忽略");
     }
 
     #[test]
