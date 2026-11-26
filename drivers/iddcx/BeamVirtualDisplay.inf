@@ -1,0 +1,72 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; Beam Virtual Display - UMDF 2 / IddCx 1.4 driver installation file.
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerName%
+CatalogFile=BeamVirtualDisplay.cat
+DriverVer=01/01/2025,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=12
+BeamVirtualDisplay_Install.NT.CopyList=12,UMDF
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+BeamVirtualDisplay.dll=1
+
+[Manufacturer]
+%ManufacturerName%=BeamVirtualDisplay,NTamd64
+
+[BeamVirtualDisplay.NTamd64]
+%DeviceName%=BeamVirtualDisplay_Install.NT,ROOT\BeamVirtualDisplay
+
+[BeamVirtualDisplay_Install.NT]
+Include=wudfrd.inf
+Needs=WudfRd.NT
+CopyFiles=BeamVirtualDisplay_Install.NT.CopyList
+
+[BeamVirtualDisplay_Install.NT.CopyList]
+BeamVirtualDisplay.dll
+
+[BeamVirtualDisplay_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,BeamVirtualDisplay_WUDFRd_Service
+AddService=BeamVirtualDisplay,0x00000002,BeamVirtualDisplay_Service
+
+[BeamVirtualDisplay_WUDFRd_Service]
+DisplayName=%WudfRdServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[BeamVirtualDisplay_Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\UMDF\BeamVirtualDisplay.dll
+
+[BeamVirtualDisplay_Install.NT.Wdf]
+UmdfLibraryVersion=2.15.0
+IddCxVersion=1.4
+ServiceBinary=%12%\UMDF\BeamVirtualDisplay.dll
+
+[Strings]
+ManufacturerName="Beam"
+DeviceName="Beam Virtual Display"
+DiskName="Beam Virtual Display Installation Media"
+ServiceName="Beam Virtual Display"
+WudfRdServiceName="Windows User Mode Driver Framework"
+
+[Strings.0804]
+ManufacturerName="Beam"
+DeviceName="Beam 虚拟显示器"
+DiskName="Beam 虚拟显示器安装介质"
+ServiceName="Beam 虚拟显示器"
+WudfRdServiceName="Windows 用户模式驱动程序框架"
