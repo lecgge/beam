@@ -80,6 +80,11 @@ pub fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             Ok(status) => {
                 events::emit(app, events::HOST_STATE_CHANGED, status.clone());
                 sync_menu_state(app, &status);
+                crate::notify::dispatch(
+                    app,
+                    service.settings().notifications_enabled,
+                    crate::notify::NoticeIntent::Hosting { started: true },
+                );
             }
             Err(err) => {
                 tracing::warn!(code = %err.code, error = %err.message, "托盘开播失败");
@@ -93,6 +98,11 @@ pub fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             Ok(status) => {
                 events::emit(app, events::HOST_STATE_CHANGED, status.clone());
                 sync_menu_state(app, &status);
+                crate::notify::dispatch(
+                    app,
+                    service.settings().notifications_enabled,
+                    crate::notify::NoticeIntent::Hosting { started: false },
+                );
             }
             Err(err) => {
                 tracing::warn!(code = %err.code, error = %err.message, "托盘停止失败");

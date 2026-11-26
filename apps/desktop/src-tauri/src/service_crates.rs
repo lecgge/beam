@@ -82,6 +82,9 @@ pub struct DesktopSettings {
     pub launch_on_startup: bool,
     /// 客户端是否把本机键鼠回传给主机(§3.8)。默认关(敏感操作,用户主动开启)。
     pub share_input: bool,
+    /// 系统通知（§3.11）。默认开；旧 `desktop.json` 没有该字段时也视为开。
+    #[serde(default = "crate::dto::default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for DesktopSettings {
@@ -97,6 +100,7 @@ impl Default for DesktopSettings {
             minimize_to_tray: true,
             launch_on_startup: false,
             share_input: false,
+            notifications_enabled: true,
         }
     }
 }
@@ -1107,6 +1111,9 @@ impl BeamService for CrateService {
         }
         if let Some(v) = patch.share_input {
             ui.share_input = v;
+        }
+        if let Some(v) = patch.notifications_enabled {
+            ui.notifications_enabled = v;
         }
 
         // 真实落盘:%APPDATA%/Beam/config.toml + desktop.json。
@@ -2182,6 +2189,7 @@ fn settings_from(resolved: &ResolvedConfig, ui: &DesktopSettings) -> Settings {
         minimize_to_tray: ui.minimize_to_tray,
         launch_on_startup: ui.launch_on_startup,
         share_input: ui.share_input,
+        notifications_enabled: ui.notifications_enabled,
     }
 }
 
@@ -2362,5 +2370,32 @@ mod product_tests {
             state, "streaming",
             "客户端应当自动连上并进串流（实际状态 = {state}）"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn old_desktop_json_defaults_notifications_on() {
+        let ui: DesktopSettings =
+            serde_json::from_str(r#"{"language":"zh-CN","minimizeToTray":false}"#)
+                .expect("旧 desktop.json 应能解析");
+        assert!(ui.notifications_enabled, "缺字段时应默认开启");
+        assert_eq!(ui.language, "zh-CN");
+        assert!(!ui.minimize_to_tray);
+    }
+
+    #[test]
+    fn notifications_flag_roundtrips() {
+        let ui = DesktopSettings {
+            notifications_enabled: false,
+            ..DesktopSettings::default()
+        };
+        let text = serde_json::to_string(&ui).expect("应能序列化");
+        assert!(text.contains("\"notificationsEnabled\":false"));
+        let back: DesktopSettings = serde_json::from_str(&text).expect("应能反序列化");
+        assert!(!back.notifications_enabled);
     }
 }

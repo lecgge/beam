@@ -187,6 +187,7 @@ export const zhCN = {
     showOverlay: '串流统计浮层',
     minimizeToTray: '关闭窗口时收进托盘',
     launchOnStartup: '开机自启动',
+    notifications: '系统通知（配对请求与断线）',
     saved: '设置已保存',
   },
   perf: {

@@ -257,6 +257,14 @@ pub struct DisconnectedInfo {
 // 设置(§3.14)
 // ---------------------------------------------------------------------------
 
+/// 布尔设置的 serde 缺省：开启。
+///
+/// `bool::default()` 是 `false`。已有 `desktop.json` / 旧设置快照没有新字段时，
+/// 必须落到「开」，否则升级后系统通知会静默关掉。
+pub(crate) fn default_true() -> bool {
+    true
+}
+
 /// 完整设置快照,`get_settings` 返回。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,6 +310,9 @@ pub struct Settings {
     ///
     /// 默认**关**：把自己的键盘发给远程主机是敏感操作，必须由用户主动开启。
     pub share_input: bool,
+    /// 系统通知（§3.11）：配对请求与非主动断线。默认开。
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 /// `set_settings(patch)` 的参数:只带需要改的字段(§3.14 增量合并)。
@@ -334,6 +345,8 @@ pub struct SettingsPatch {
     pub launch_on_startup: Option<bool>,
     /// 客户端是否把本机键鼠回传给主机(§3.8)。
     pub share_input: Option<bool>,
+    /// 系统通知（§3.11）。`None` 表示本次增量不改这一项。
+    pub notifications_enabled: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

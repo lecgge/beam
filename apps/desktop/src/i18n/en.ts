@@ -184,6 +184,7 @@ export const en: Dictionary = {
     showOverlay: 'Stream stats overlay',
     minimizeToTray: 'Minimize to tray on close',
     launchOnStartup: 'Launch on startup',
+    notifications: 'System notifications (pairing and disconnects)',
     saved: 'Settings saved',
   },
   perf: {

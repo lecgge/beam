@@ -17,6 +17,8 @@ mod commands;
 mod dto;
 mod error;
 mod events;
+// §3.11 系统通知（CM-19）：配对请求与非主动断线。
+mod notify;
 // §3.3 的 PIN 格式校验与尝试预算(S11):`connect` 的 PIN 参数在这里被真正校验。
 mod pin;
 mod service;
@@ -47,6 +49,7 @@ fn main() {
     let service: Arc<dyn BeamService> = service::create_service();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(service.clone())
         .setup(move |app| {
             tray::setup(app.handle())?;

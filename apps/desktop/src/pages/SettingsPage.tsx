@@ -258,6 +258,13 @@ export function SettingsPage() {
               onChange={(value) => void apply({ launchOnStartup: value })}
             />
           </SettingRow>
+          <SettingRow label={t('settings.notifications')}>
+            <Toggle
+              checked={settings.notificationsEnabled}
+              ariaLabel={t('settings.notifications')}
+              onChange={(value) => void apply({ notificationsEnabled: value })}
+            />
+          </SettingRow>
         </Card>
       </div>
     </div>

@@ -49,6 +49,32 @@ pub fn emit<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
     }
 }
 
+/// 广播 `session://disconnected`，并按设置发系统通知。
+///
+/// `reason == "by_user"` 时通知层静默（用户自己点的断开）。
+pub fn emit_disconnected(app: &AppHandle, notifications_enabled: bool, info: DisconnectedInfo) {
+    emit(app, SESSION_DISCONNECTED, info.clone());
+    crate::notify::dispatch(
+        app,
+        notifications_enabled,
+        crate::notify::NoticeIntent::Disconnected(info),
+    );
+}
+
+/// 广播 `pair://request`，并按设置发系统通知（同一请求 id 只发一次）。
+pub fn emit_pair_request(
+    app: &AppHandle,
+    notifications_enabled: bool,
+    request: crate::dto::PairRequest,
+) {
+    emit(app, PAIR_REQUEST, request.clone());
+    crate::notify::dispatch(
+        app,
+        notifications_enabled,
+        crate::notify::NoticeIntent::Pair(request),
+    );
+}
+
 /// 启动后台定时器,驱动周期性与状态型事件。
 pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
     // --- session://stats(500 ms)---
@@ -68,9 +94,9 @@ pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
                     if !outcome.ok {
                         let session_id =
                             service.session().map(|s| s.session_id).unwrap_or_default();
-                        emit(
+                        emit_disconnected(
                             &app,
-                            SESSION_DISCONNECTED,
+                            service.settings().notifications_enabled,
                             DisconnectedInfo {
                                 session_id,
                                 reason: "transport_failed".to_string(),
@@ -97,9 +123,9 @@ pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
                             }
                             let session_id =
                                 service.session().map(|s| s.session_id).unwrap_or_default();
-                            emit(
+                            emit_disconnected(
                                 &app,
-                                SESSION_DISCONNECTED,
+                                service.settings().notifications_enabled,
                                 DisconnectedInfo {
                                     session_id,
                                     reason: "session_error".to_string(),
@@ -124,9 +150,9 @@ pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
                         SessionEventInfo::Closed => {
                             let session_id =
                                 service.session().map(|s| s.session_id).unwrap_or_default();
-                            emit(
+                            emit_disconnected(
                                 &app,
-                                SESSION_DISCONNECTED,
+                                service.settings().notifications_enabled,
                                 DisconnectedInfo {
                                     session_id,
                                     reason: "closed".to_string(),
@@ -141,8 +167,9 @@ pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
                     }
                 }
                 // §3.3:新出现的配对请求(主机端人工确认)。
+                let notifications_enabled = service.settings().notifications_enabled;
                 for request in service.take_new_pair_requests() {
-                    emit(&app, PAIR_REQUEST, request);
+                    emit_pair_request(&app, notifications_enabled, request);
                 }
                 if let Some(stats) = service.session_stats() {
                     emit(&app, SESSION_STATS, stats);
@@ -198,8 +225,9 @@ pub fn start_background_timers(app: AppHandle, service: Arc<dyn BeamService>) {
         let service = service.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(600)).await;
+            let notifications_enabled = service.settings().notifications_enabled;
             for request in service.pair_requests() {
-                emit(&app, PAIR_REQUEST, request);
+                emit_pair_request(&app, notifications_enabled, request);
             }
         });
     }

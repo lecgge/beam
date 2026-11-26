@@ -74,6 +74,8 @@ tauri-build = { version = "~2.6.3", features = [] }
 
 [dependencies]
 tauri = { version = "~2.11.6", features = ["tray-icon", "image-png"] }
+# §3.11 系统通知（CM-19）。发送失败只记日志，不进入视频路径。
+tauri-plugin-notification = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # 与 tauri 2.11 内部运行时共用同一个 tokio 1.x,供后台定时器做 sleep。

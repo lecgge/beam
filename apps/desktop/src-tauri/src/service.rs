@@ -642,6 +642,7 @@ impl BeamService for LocalService {
         apply!(show_stats_overlay);
         apply!(minimize_to_tray);
         apply!(launch_on_startup);
+        apply!(notifications_enabled);
 
         inner.bump();
         Ok(inner.settings.clone())
@@ -898,6 +899,8 @@ fn default_settings() -> Settings {
         launch_on_startup: false,
         // §3.8：客户端键鼠回传默认关（敏感操作，用户主动开启）。
         share_input: false,
+        // §3.11：系统通知默认开。
+        notifications_enabled: true,
     }
 }
 

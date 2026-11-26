@@ -44,6 +44,11 @@ pub fn start_hosting(
     let status = service.start_hosting(opts)?;
     events::emit(&app, events::HOST_STATE_CHANGED, status.clone());
     crate::tray::sync_menu_state(&app, &status);
+    crate::notify::dispatch(
+        &app,
+        service.settings().notifications_enabled,
+        crate::notify::NoticeIntent::Hosting { started: true },
+    );
     Ok(status)
 }
 
@@ -55,6 +60,11 @@ pub fn stop_hosting(app: AppHandle, service: Svc<'_>) -> Result<HostStatus, Beam
     let status = service.stop_hosting()?;
     events::emit(&app, events::HOST_STATE_CHANGED, status.clone());
     crate::tray::sync_menu_state(&app, &status);
+    crate::notify::dispatch(
+        &app,
+        service.settings().notifications_enabled,
+        crate::notify::NoticeIntent::Hosting { started: false },
+    );
     Ok(status)
 }
 
@@ -127,9 +137,9 @@ pub fn connect(
 #[tauri::command]
 pub fn disconnect(app: AppHandle, service: Svc<'_>) -> Result<(), BeamError> {
     let session = service.disconnect()?;
-    events::emit(
+    events::emit_disconnected(
         &app,
-        events::SESSION_DISCONNECTED,
+        service.settings().notifications_enabled,
         DisconnectedInfo {
             session_id: session.session_id,
             reason: "by_user".to_string(),

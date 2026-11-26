@@ -179,6 +179,8 @@ export interface Settings {
   launchOnStartup: boolean
   // 输入(§3.8)：是否把本机键鼠回传给主机
   shareInput: boolean
+  // 系统通知（§3.11）：配对请求与非主动断线。默认开。
+  notificationsEnabled: boolean
 }
 
 /** `set_settings(patch)` 的增量载荷:只带需要改的字段。 */
