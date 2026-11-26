@@ -11,7 +11,8 @@ import dev.beam.feature.stream.StreamImmersive
  *
  * 与手机端共用 [BeamRoot]，但传入 `isTv = true`：
  * - 字号整体放大（TV 观看距离更远，§3.12 `:app` 职责）；
- * - 主机列表项支持 D-pad 焦点导航（见 `:feature-discovery` 的 `HostCard`）。
+ * - 发现 / 配对 / 设置页的可交互项带 D-pad 焦点与主色描边
+ *   （见 `core-data` 的 `tvFocusTarget`）。手机端 `isTv = false`，外观不变。
  *
  * TV 端通过 `LEANBACK_LAUNCHER` 出现在系统启动器里，
  * 且 manifest 中 `android.software.leanback` 声明为 `required="false"`，

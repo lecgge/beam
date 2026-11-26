@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -42,6 +43,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.beam.core.data.ui.BeamDialog
 import dev.beam.core.data.ui.BeamTokens
+import dev.beam.core.data.ui.beamFocusColor
+import dev.beam.core.data.ui.tvFocusTarget
 
 /**
  * 主机列表页（原型「Android 端 → 主机列表」）。
@@ -65,6 +68,7 @@ fun DiscoveryScreen(
     onRemoveTrust: (HostRow) -> Unit = {},
     onManualConnect: (String) -> Unit = {},
     onCopyAddress: (HostRow) -> Unit = {},
+    isTv: Boolean = false,
 ) {
     // 待确认的「移除信任」目标。
     var pendingRemoval by remember { mutableStateOf<HostRow?>(null) }
@@ -89,8 +93,8 @@ fun DiscoveryScreen(
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onRefresh) { Text("刷新") }
-            TextButton(onClick = onOpenSettings) { Text("设置") }
+            TextButton(onClick = onRefresh, modifier = Modifier.tvFocusTarget(isTv)) { Text("刷新") }
+            TextButton(onClick = onOpenSettings, modifier = Modifier.tvFocusTarget(isTv)) { Text("设置") }
         }
 
         Spacer(Modifier.height(BeamTokens.SpacingMd))
@@ -128,6 +132,7 @@ fun DiscoveryScreen(
 
         if (state.isEmpty) {
             EmptyState(
+                isTv = isTv,
                 onRefresh = onRefresh,
                 onManual = { manualVisible = true },
             )
@@ -136,6 +141,7 @@ fun DiscoveryScreen(
                 items(state.hosts, key = { it.peer.id + it.peer.address }) { row ->
                     HostCard(
                         row = row,
+                        isTv = isTv,
                         onClick = { onHostClick(row) },
                         onPair = { onPairClick(row) },
                         onCopyAddress = { onCopyAddress(row) },
@@ -159,6 +165,7 @@ fun DiscoveryScreen(
                 onRemoveTrust(row)
             },
             onDismiss = { pendingRemoval = null },
+            isTv = isTv,
         )
     }
 
@@ -179,6 +186,7 @@ fun DiscoveryScreen(
                 manualVisible = false
                 manualAddress = ""
             },
+            isTv = isTv,
         ) {
             OutlinedTextField(
                 value = manualAddress,
@@ -186,7 +194,7 @@ fun DiscoveryScreen(
                 singleLine = true,
                 label = { Text("主机地址") },
                 placeholder = { Text("192.168.1.10:4827") },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().tvFocusTarget(isTv),
             )
         }
     }
@@ -195,16 +203,20 @@ fun DiscoveryScreen(
 @Composable
 private fun HostCard(
     row: HostRow,
+    isTv: Boolean,
     onClick: () -> Unit,
     onPair: () -> Unit,
     onCopyAddress: () -> Unit,
     onRequestRemoveTrust: () -> Unit,
 ) {
-    // TV（10 英尺）用 D-pad 导航：焦点可见、中心键激活。
+    // 手机端保持原来的 onFocusEvent。TV 用 onFocusChanged 驱动主色描边；
+    // clickable 本身可聚焦，并消费中心键 / Enter，避免再套一层 focusable 连点两次。
     val focused = remember { mutableStateOf(false) }
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
+    val focusColor = if (isTv) beamFocusColor() else MaterialTheme.colorScheme.primary
+    val navigation = if (isTv) {
+        Modifier.onFocusChanged { focused.value = it.isFocused || it.hasFocus }
+    } else {
+        Modifier
             .onKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown &&
                     (event.key == Key.DirectionCenter || event.key == Key.Enter)
@@ -216,16 +228,17 @@ private fun HostCard(
                 }
             }
             .onFocusEvent { state -> focused.value = state.isFocused }
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(navigation)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(BeamTokens.RadiusCard),
         color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(
             width = if (focused.value) 2.dp else 1.dp,
-            color = if (focused.value) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outline
-            },
+            color = if (focused.value) focusColor else MaterialTheme.colorScheme.outline,
         ),
     ) {
         Column(modifier = Modifier.padding(BeamTokens.SpacingLg)) {
@@ -253,12 +266,12 @@ private fun HostCard(
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(BeamTokens.SpacingSm)) {
-                    TextButton(onClick = onCopyAddress) { Text("复制地址") }
-                    TextButton(onClick = onRequestRemoveTrust) { Text("移除信任") }
+                    TextButton(onClick = onCopyAddress, modifier = Modifier.tvFocusTarget(isTv)) { Text("复制地址") }
+                    TextButton(onClick = onRequestRemoveTrust, modifier = Modifier.tvFocusTarget(isTv)) { Text("移除信任") }
                 }
             } else {
                 Spacer(Modifier.height(BeamTokens.SpacingSm))
-                TextButton(onClick = onPair) {
+                TextButton(onClick = onPair, modifier = Modifier.tvFocusTarget(isTv)) {
                     Text("配对")
                 }
             }
@@ -309,6 +322,7 @@ private fun NoticeCard(text: String, accent: Color) {
  */
 @Composable
 private fun EmptyState(
+    isTv: Boolean,
     onRefresh: () -> Unit,
     onManual: () -> Unit,
 ) {
@@ -332,6 +346,7 @@ private fun EmptyState(
         Spacer(Modifier.height(BeamTokens.SpacingXl))
         Button(
             onClick = onRefresh,
+            modifier = Modifier.tvFocusTarget(isTv),
             shape = RoundedCornerShape(BeamTokens.RadiusButton),
         ) {
             Text("重新扫描")
@@ -339,6 +354,7 @@ private fun EmptyState(
         Spacer(Modifier.height(BeamTokens.SpacingSm))
         OutlinedButton(
             onClick = onManual,
+            modifier = Modifier.tvFocusTarget(isTv),
             shape = RoundedCornerShape(BeamTokens.RadiusButton),
         ) {
             Text("手动输入 IP")

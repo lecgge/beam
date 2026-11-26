@@ -22,6 +22,13 @@ import java.io.IOException
  */
 class HostRepo(
     private val dataStore: DataStore<Preferences>,
+    /**
+     * 可选密封箱。
+     *
+     * 为 null 时按明文读写（JVM 单测与旧调用方）。
+     * 非 null 时写入 `v1:` 密文；读取时解密，并兼容尚未加密的旧明文。
+     */
+    private val secretBox: SecretBox? = null,
 ) {
 
     /** 已信任的主机列表。 */
@@ -29,22 +36,22 @@ class HostRepo(
         .catch { cause ->
             if (cause is IOException) emit(emptyPreferences()) else throw cause
         }
-        .map { prefs -> PeerCodec.decodeAll(prefs[Keys.TRUSTED_HOSTS] ?: "") }
+        .map { prefs -> decodeStored(prefs[Keys.TRUSTED_HOSTS] ?: "") }
 
     /** 新增或更新一条信任记录（按指纹去重）。 */
     suspend fun upsert(host: TrustedHost) {
         dataStore.edit { prefs ->
-            val current = PeerCodec.decodeAll(prefs[Keys.TRUSTED_HOSTS] ?: "")
+            val current = decodeStored(prefs[Keys.TRUSTED_HOSTS] ?: "")
             val merged = current.filterNot { it.peer.fingerprint == host.peer.fingerprint } + host
-            prefs[Keys.TRUSTED_HOSTS] = PeerCodec.encodeAll(merged)
+            prefs[Keys.TRUSTED_HOSTS] = encodeStored(merged)
         }
     }
 
     /** 按指纹移除信任记录。 */
     suspend fun remove(fingerprint: String) {
         dataStore.edit { prefs ->
-            val current = PeerCodec.decodeAll(prefs[Keys.TRUSTED_HOSTS] ?: "")
-            prefs[Keys.TRUSTED_HOSTS] = PeerCodec.encodeAll(
+            val current = decodeStored(prefs[Keys.TRUSTED_HOSTS] ?: "")
+            prefs[Keys.TRUSTED_HOSTS] = encodeStored(
                 current.filterNot { it.peer.fingerprint == fingerprint },
             )
         }
@@ -60,6 +67,28 @@ class HostRepo(
     /** 清空信任库。 */
     suspend fun clear() {
         dataStore.edit { prefs -> prefs[Keys.TRUSTED_HOSTS] = "" }
+    }
+
+    private fun encodeStored(hosts: List<TrustedHost>): String {
+        val plain = PeerCodec.encodeAll(hosts)
+        val box = secretBox ?: return plain
+        return box.encrypt(plain)
+    }
+
+    /**
+     * 读出信任库正文。
+     *
+     * `v1:` 开头走解密；否则当作旧版明文（迁移）。解密失败时退回空列表，不把乱码当成主机。
+     */
+    private fun decodeStored(stored: String): List<TrustedHost> {
+        if (stored.isBlank()) return emptyList()
+        val box = secretBox
+        val plain = if (box != null && SecretBoxCodec.isEncrypted(stored)) {
+            runCatching { box.decrypt(stored) }.getOrNull() ?: return emptyList()
+        } else {
+            stored
+        }
+        return PeerCodec.decodeAll(plain)
     }
 
     private object Keys {

@@ -68,6 +68,7 @@ object Routes {
 fun BeamNavHost(
     container: AppContainer,
     navController: NavHostController = rememberNavController(),
+    isTv: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -89,6 +90,7 @@ fun BeamNavHost(
 
             DiscoveryScreen(
                 state = state,
+                isTv = isTv,
                 onHostClick = { row ->
                     container.selectedPeer.value = row.peer
                     navController.navigate(if (row.trusted) Routes.STREAM else Routes.PAIRING)
@@ -142,6 +144,7 @@ fun BeamNavHost(
 
             PairingScreen(
                 state = state,
+                isTv = isTv,
                 onDigit = viewModel::onDigit,
                 onBackspace = viewModel::onBackspace,
                 onSubmit = viewModel::onSubmit,
@@ -215,6 +218,7 @@ fun BeamNavHost(
             val state by viewModel.state.collectAsStateWithLifecycle()
             SettingsScreen(
                 state = state,
+                isTv = isTv,
                 onBack = { navController.popBackStack() },
                 onResolutionChange = viewModel::setResolution,
                 onFpsChange = viewModel::setFps,

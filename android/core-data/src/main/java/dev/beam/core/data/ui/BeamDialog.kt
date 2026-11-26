@@ -68,6 +68,8 @@ fun BeamDialog(
     confirmLabel: String = "确定",
     dismissLabel: String = "取消",
     destructive: Boolean = false,
+    /** TV 上为确认 / 取消按钮补焦点描边。手机端保持 false。 */
+    isTv: Boolean = false,
     /** 面板内的自定义内容（例如输入框）。 */
     content: (@Composable () -> Unit)? = null,
 ) {
@@ -119,6 +121,7 @@ fun BeamDialog(
                     ) {
                         OutlinedButton(
                             onClick = onDismiss,
+                            modifier = Modifier.tvFocusTarget(isTv),
                             shape = RoundedCornerShape(BeamTokens.RadiusButton),
                         ) {
                             Text(dismissLabel)
@@ -126,6 +129,7 @@ fun BeamDialog(
                         Spacer(Modifier.width(BeamTokens.SpacingSm))
                         Button(
                             onClick = onConfirm,
+                            modifier = Modifier.tvFocusTarget(isTv),
                             shape = RoundedCornerShape(BeamTokens.RadiusButton),
                             colors = if (destructive) {
                                 ButtonDefaults.buttonColors(

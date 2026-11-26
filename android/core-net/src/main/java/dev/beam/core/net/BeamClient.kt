@@ -65,6 +65,21 @@ interface BeamClient {
 
     /** 释放底层运行时资源。 */
     fun close()
+
+    /**
+     * 把指纹写入运行中的 Rust 信任库。
+     *
+     * 旧的 `.so` 没有这个方法时是空操作：持久化仍由 [dev.beam.core.data.HostRepo] 负责，
+     * 下次启动会再灌进 `BeamClient`。
+     */
+    fun addTrustedFingerprint(fingerprint: String, name: String, platform: String) {}
+
+    /**
+     * 从运行中的 Rust 信任库移除指纹。
+     *
+     * @return 是否确实移除了；原生方法不存在时返回 false。
+     */
+    fun removeTrustedFingerprint(fingerprint: String): Boolean = false
 }
 
 /** 配对结果。 */

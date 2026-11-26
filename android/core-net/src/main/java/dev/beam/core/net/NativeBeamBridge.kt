@@ -138,6 +138,42 @@ class NativeBeamBridge private constructor(
         scope.cancel()
     }
 
+    override fun addTrustedFingerprint(fingerprint: String, name: String, platform: String) {
+        val method = Reflect.findMethodByName(nativeClient.javaClass, "addTrustedFingerprint")
+            ?: Reflect.findMethodByName(nativeClient.javaClass, "add_trusted_fingerprint")
+            ?: return
+        runCatching { Reflect.invoke(nativeClient, method, fingerprint, name, platform) }
+    }
+
+    override fun removeTrustedFingerprint(fingerprint: String): Boolean {
+        val method = Reflect.findMethodByName(nativeClient.javaClass, "removeTrustedFingerprint")
+            ?: Reflect.findMethodByName(nativeClient.javaClass, "remove_trusted_fingerprint")
+            ?: return false
+        val raw = runCatching { Reflect.invoke(nativeClient, method, fingerprint) }.getOrNull()
+        return raw as? Boolean ?: false
+    }
+
+    /**
+     * 读出当前 TLS 身份的 PEM，供 Keystore 加密保存。
+     *
+     * 生成物还没有 `identityPem` 时返回 null。
+     */
+    fun currentIdentityPem(): Pair<String, String>? {
+        val method = Reflect.findMethodByName(nativeClient.javaClass, "identityPem")
+            ?: Reflect.findMethodByName(nativeClient.javaClass, "identity_pem")
+            ?: return null
+        val raw = runCatching { Reflect.invoke(nativeClient, method) }.getOrNull() ?: return null
+        if (raw is Pair<*, *>) {
+            val cert = raw.first as? String
+            val key = raw.second as? String
+            if (!cert.isNullOrBlank() && !key.isNullOrBlank()) return cert to key
+        }
+        val cert = Reflect.readString(raw, "certPem", "cert_pem")
+        val key = Reflect.readString(raw, "keyPem", "key_pem")
+        if (cert.isNullOrBlank() || key.isNullOrBlank()) return null
+        return cert to key
+    }
+
     // ------------------------------------------------------------- 内部实现
 
     private fun newDiscoveryListener(onHost: (DiscoveredHost) -> Unit): Any {
@@ -354,6 +390,12 @@ class NativeBeamBridge private constructor(
                         "connect_timeout_ms" to config.connectTimeoutMs,
                         "reconnectTimeoutMs" to config.reconnectTimeoutMs,
                         "reconnect_timeout_ms" to config.reconnectTimeoutMs,
+                        "identityCertPem" to config.identityCertPem,
+                        "identity_cert_pem" to config.identityCertPem,
+                        "identityKeyPem" to config.identityKeyPem,
+                        "identity_key_pem" to config.identityKeyPem,
+                        "trustedFingerprints" to config.trustedFingerprints,
+                        "trusted_fingerprints" to config.trustedFingerprints,
                     ),
                 )
             } else {
@@ -411,6 +453,20 @@ data class BeamClientConfig(
     val connectTimeoutMs: Int = 10_000,
     /** 重连窗口（毫秒，§3.9 `reconnect_timeout=30s`）。 */
     val reconnectTimeoutMs: Int = 30_000,
+    /**
+     * 已持久化的证书 PEM。空串表示还没有，由 Rust 现场生成。
+     *
+     * 旧的 uniffi 绑定没有这个字段时，反射装配会忽略它。
+     */
+    val identityCertPem: String = "",
+    /** 已持久化的私钥 PEM。必须与 [identityCertPem] 成对出现。 */
+    val identityKeyPem: String = "",
+    /**
+     * 已信任指纹（64 位十六进制）。
+     *
+     * 短指纹（mDNS 只广播前 8 位）放不进 Rust `Fingerprint`，调用方应事先滤掉。
+     */
+    val trustedFingerprints: List<String> = emptyList(),
 )
 
 /**

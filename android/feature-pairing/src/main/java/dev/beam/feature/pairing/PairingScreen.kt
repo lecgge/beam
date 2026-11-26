@@ -48,6 +48,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import dev.beam.core.data.ui.BeamTokens
+import dev.beam.core.data.ui.tvFocusTarget
 import java.util.concurrent.Executors
 
 /**
@@ -68,6 +69,8 @@ fun PairingScreen(
     onQrScanned: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    /** TV 形态补焦点描边与 D-pad。手机端保持 false，外观不变。 */
+    isTv: Boolean = false,
 ) {
     Column(
         modifier = modifier
@@ -75,7 +78,7 @@ fun PairingScreen(
             .background(MaterialTheme.colorScheme.background)
             .padding(BeamTokens.SpacingXl),
     ) {
-        TextButton(onClick = onBack) { Text("← 返回") }
+        TextButton(onClick = onBack, modifier = Modifier.tvFocusTarget(isTv)) { Text("← 返回") }
         Text(
             text = state.peer?.name?.let { "配对 $it" } ?: "配对主机",
             style = MaterialTheme.typography.titleLarge,
@@ -100,6 +103,7 @@ fun PairingScreen(
                     pin = state.pin,
                     pinLength = state.pinLength,
                     enabled = state.phase != PairingPhase.PAIRING,
+                    isTv = isTv,
                     onDigit = onDigit,
                     onBackspace = onBackspace,
                     onSubmit = onSubmit,
@@ -110,6 +114,7 @@ fun PairingScreen(
                     pin = state.pin,
                     pinLength = state.pinLength,
                     enabled = true,
+                    isTv = isTv,
                     onDigit = onDigit,
                     onBackspace = onBackspace,
                     onSubmit = onSubmit,
@@ -144,6 +149,7 @@ private fun PinKeypad(
     pin: String,
     pinLength: Int,
     enabled: Boolean,
+    isTv: Boolean,
     onDigit: (Int) -> Unit,
     onBackspace: () -> Unit,
     onSubmit: () -> Unit,
@@ -160,9 +166,27 @@ private fun PinKeypad(
             ) {
                 row.forEach { key ->
                     when (key) {
-                        -1 -> KeyButton(text = "⌫", enabled = enabled, onClick = onBackspace, modifier = Modifier.weight(1f))
-                        -2 -> KeyButton(text = "✓", enabled = enabled && pin.length == pinLength, onClick = onSubmit, modifier = Modifier.weight(1f))
-                        else -> KeyButton(text = key.toString(), enabled = enabled, onClick = { onDigit(key) }, modifier = Modifier.weight(1f))
+                        -1 -> KeyButton(
+                            text = "⌫",
+                            enabled = enabled,
+                            isTv = isTv,
+                            onClick = onBackspace,
+                            modifier = Modifier.weight(1f),
+                        )
+                        -2 -> KeyButton(
+                            text = "✓",
+                            enabled = enabled && pin.length == pinLength,
+                            isTv = isTv,
+                            onClick = onSubmit,
+                            modifier = Modifier.weight(1f),
+                        )
+                        else -> KeyButton(
+                            text = key.toString(),
+                            enabled = enabled,
+                            isTv = isTv,
+                            onClick = { onDigit(key) },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
@@ -205,13 +229,14 @@ private fun PinSlots(pin: String, pinLength: Int) {
 private fun KeyButton(
     text: String,
     enabled: Boolean,
+    isTv: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.height(48.dp),
+        modifier = modifier.height(48.dp).tvFocusTarget(isTv),
         shape = RoundedCornerShape(BeamTokens.RadiusButton),
     ) {
         Text(text = text, style = MaterialTheme.typography.titleMedium)

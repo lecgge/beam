@@ -11,7 +11,7 @@
 //!
 //! - **负责**：FFI 导出面、帧回调桥接、事件桥接。
 //! - **不负责**：解码 / 渲染 / 输入采集（留在 Kotlin 侧，§3.12）。
-//! - **依赖**：session、net、pair、discovery。
+//! - **依赖**：session、net、pair、discovery；`opus-decode` feature 下另依赖 `beam-audio`。
 //! - **被依赖**：Android `core-net`。
 //! - **禁止**：不得引入 capture / encode / input / decode / render 等平台 crate（§4）。
 //!
@@ -79,7 +79,8 @@ pub mod error;
 pub mod ffi;
 
 pub use client::{
-    BeamClient, ClientConfig, DiscoveryListener, FfiInputQueue, FfiSession, FrameSink, PeerInfo,
+    BeamClient, ClientConfig, DiscoveryListener, FfiInputQueue, FfiSession, FrameSink, OpusDecoder,
+    PeerInfo,
 };
 pub use error::{message, FfiError};
 

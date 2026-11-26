@@ -8,6 +8,7 @@ import dev.beam.core.net.BeamClient
 import dev.beam.core.net.DiscoveredHost
 import dev.beam.core.net.DiscoverySource
 import dev.beam.core.net.Peer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -115,7 +116,10 @@ class DiscoveryViewModel(
     suspend fun removeTrust(row: HostRow): Boolean {
         val fingerprint = row.peer.fingerprint
         val removed = if (fingerprint.isNotBlank()) {
-            runCatching { hostRepo.remove(fingerprint) }.isSuccess
+            runCatching {
+                hostRepo.remove(fingerprint)
+                client.removeTrustedFingerprint(fingerprint)
+            }.isSuccess
         } else {
             true
         }
@@ -138,6 +142,21 @@ class DiscoveryViewModel(
     /** 报告一条错误提示（留在页面上，不弹窗）。 */
     fun reportError(message: String) {
         _state.update { it.copy(error = message) }
+    }
+
+    /**
+     * 向主机发送 Wake-on-LAN 魔术包（PP-01）。
+     *
+     * MAC 非法或 UDP 发送失败时，把原因留在 [DiscoveryUiState.error]。
+     * 成功不改状态（没有「已唤醒」的确认回包）。
+     */
+    fun wakeHost(mac: String, broadcastIp: String = WakeOnLan.DEFAULT_BROADCAST) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { WakeOnLan.sendMagicPacket(mac, broadcastIp) }
+                .onFailure { cause ->
+                    _state.update { it.copy(error = cause.message ?: "发送唤醒包失败") }
+                }
+        }
     }
 
     private fun merge(target: MutableMap<String, HostRow>, host: DiscoveredHost) {

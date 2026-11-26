@@ -74,6 +74,8 @@ data class StreamUiState(
     val toolbarVisible: Boolean = true,
     val resolutionLabel: String = "",
     val codecLabel: String = "",
+    /** 目标帧率，交给 [dev.beam.core.renderer.StreamSurfaceController] 设置刷新率。 */
+    val targetFps: Int = 60,
     /** 客户端丢弃的帧数（本地统计）。 */
     val droppedFrames: Long = 0L,
     /** 输入回传失败的原因（null 表示正常）。 */
@@ -146,6 +148,7 @@ class StreamViewModel(
                     resolutionLabel = "${cfg.width}x${cfg.height}",
                     codecLabel = cfg.codec.name,
                     overlayVisible = settings.overlayEnabled,
+                    targetFps = cfg.fps,
                 )
             }
 

@@ -18,15 +18,15 @@
 //! - 帧与事件都在**同一个专用线程**（`beam-ffi-session`）上回调 `FrameSink`，
 //!   调用方必须尽快返回，不要在回调里做重活。
 //!
-//! ## 身份与信任库（**边界**：仍需上层提供）
+//! ## 身份与信任库
 //!
-//! - 本机 TLS 身份：当前用 [`beam_pair::Identity::generate`] **现场生成**，
-//!   **不落盘**（`beam-ffi` 里没有密钥存储后端）；
-//! - 信任库：当前恒为空，对端可信与否由**本次连接固定的指纹**决定
-//!   （指纹来自扫码配对载荷）。
+//! - 本机 TLS 身份：成对传入 `identity_cert_pem` + `identity_key_pem` 时，
+//!   经 [`Identity::load_or_create`] 还原；两者都空则现场生成。
+//!   [`BeamClient::identity_pem`] 导出 PEM，由上层（Android KeyStore）加密落盘。
+//! - 信任库：[`ClientConfig::trusted_fingerprints`] 在启动时预载，
+//!   [`BeamClient::add_trusted_fingerprint`] 的写入对后续连接立即生效。
 //!
-//! 这两件事（身份持久化 / 信任库写入）必须由上层（Android `core-data`）提供，
-//! 本层没有假装已经持久化。
+//! 私钥 PEM 不写入日志。
 
 // crate 级 lint 在 `uniffi` feature 打开时放宽为 `allow`（uniffi scaffolding 含 unsafe impl），
 // 这里用模块级 `deny` 把业务代码重新收紧。
@@ -39,7 +39,9 @@ use std::time::Duration;
 
 use beam_discovery::{DiscoveredHost, DiscoveryEvent};
 use beam_net::{NetConfig, NetEndpoint, TlsIdentity};
-use beam_pair::{Fingerprint, Identity, PairPayload, PeerVerifier, TrustStore};
+use beam_pair::{
+    Fingerprint, Identity, KeyStore, PairPayload, PeerVerifier, TrustStore, TrustedPeer,
+};
 use beam_proto::{InputEvent, StreamConfig};
 use beam_session::{InputSource, PeerAddr, SessionEvent, SessionHandle};
 
@@ -194,7 +196,9 @@ impl std::ops::Deref for FfiSession {
 }
 
 /// 客户端配置（§3.12 `BeamClient::new(config)`）。
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` 会涂掉证书和私钥，避免 PEM 进日志（§3.15）。
+#[derive(Clone, Default)]
 pub struct ClientConfig {
     /// 设备名（展示用）。
     pub device_name: String,
@@ -204,6 +208,32 @@ pub struct ClientConfig {
     pub auto_reconnect: bool,
     /// 是否启用日志。
     pub enable_logging: bool,
+    /// 已持久化的证书 PEM。必须与 [`Self::identity_key_pem`] 成对出现；都空则现场生成。
+    pub identity_cert_pem: Option<String>,
+    /// 已持久化的 PKCS#8 私钥 PEM。
+    pub identity_key_pem: Option<String>,
+    /// 启动时预载入信任库的指纹（64 位十六进制）。空白项跳过，非法项让 `new` 失败。
+    pub trusted_fingerprints: Vec<String>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("enable_logging", &self.enable_logging)
+            .field(
+                "identity_cert_pem",
+                &self.identity_cert_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "identity_key_pem",
+                &self.identity_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field("trusted_fingerprints", &self.trusted_fingerprints.len())
+            .finish()
+    }
 }
 
 /// 配对后的主机信息（跨 FFI 传递）。
@@ -291,19 +321,25 @@ where
 
 /// 客户端的对端证书校验器（§3.3「客户端只信已配对主机的指纹」）。
 ///
-/// 可信来源有两处：
+/// 可信来源有两处，而且信任库与 [`BeamClient`] 共享同一把锁：
 ///
-/// 1. **信任库**（[`TrustStore`]）：已配对主机，**由上层写入**（本层当前恒为空）；
+/// 1. **信任库**（[`TrustStore`]）：配对后 [`BeamClient::add_trusted_fingerprint`] 写入，
+///    后续握手立刻可见；
 /// 2. **本次连接固定的指纹**：来自扫码配对载荷（[`PeerInfo::fingerprint`]）。
 #[derive(Debug)]
 struct ClientPeerVerifier {
-    trust: TrustStore,
+    trust: Arc<Mutex<TrustStore>>,
     pinned: Option<Fingerprint>,
 }
 
 impl PeerVerifier for ClientPeerVerifier {
     fn verify(&self, fp: &Fingerprint) -> bool {
-        self.trust.is_trusted(fp) || self.pinned.as_ref() == Some(fp)
+        let trusted = self
+            .trust
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_trusted(fp);
+        trusted || self.pinned.as_ref() == Some(fp)
     }
 }
 
@@ -371,12 +407,12 @@ impl beam_session::TransportFactory for ClientTransportFactory {
 /// Beam 客户端（§3.12 导出面）。
 pub struct BeamClient {
     config: ClientConfig,
-    trust: TrustStore,
-    /// 本机 TLS 身份（§3.3）。
-    ///
-    /// **当前不持久化**：每次 [`BeamClient::new`] 现场生成一份新的自签身份。
-    /// 持久化必须由上层提供存储后端（`beam_pair::KeyStore`）后接上。
+    /// 信任库。与连接校验器共享，配对写入对后续握手立即生效。
+    trust: Arc<Mutex<TrustStore>>,
+    /// 本机 TLS 身份（§3.3）。有成对 PEM 时还原，否则现场生成。
     identity: Identity,
+    /// 当前身份的 PEM（证书, PKCS#8 私钥）。供上层加密落盘，不进日志。
+    identity_material: (String, String),
     /// 常驻 tokio 运行时（§3.12「Rust tokio 运行时在 so 内」）。
     runtime: tokio::runtime::Runtime,
 }
@@ -385,17 +421,19 @@ impl std::fmt::Debug for BeamClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BeamClient")
             .field("config", &self.config)
-            .field("identity", &self.identity)
+            .field("fingerprint", &self.identity.fingerprint().to_hex())
             .finish()
     }
 }
 
 impl BeamClient {
     /// 创建客户端（§3.12 `BeamClient::new(config)`）。
+    ///
+    /// 证书与私钥必须成对出现。只给其中一个返回 [`FfiError::ConnectFailed`]，
+    /// 不会静默换成新身份。信任库里的非法指纹返回 [`FfiError::InvalidPayload`]。
     pub fn new(config: ClientConfig) -> Result<Self, FfiError> {
-        let identity = Identity::generate().map_err(|e| FfiError::ConnectFailed {
-            reason: format!("生成本机 TLS 身份失败: {e}"),
-        })?;
+        let (identity, identity_material) = load_identity(&config)?;
+        let trust = Arc::new(Mutex::new(preload_trust(&config)?));
         // §3.12「Rust tokio 运行时在 so 内」：常驻运行时随客户端一起活着，
         // QUIC 的收发由它的工作线程驱动。
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -406,8 +444,9 @@ impl BeamClient {
             })?;
         Ok(Self {
             config,
-            trust: TrustStore::new(),
+            trust,
             identity,
+            identity_material,
             runtime,
         })
     }
@@ -417,19 +456,55 @@ impl BeamClient {
         &self.config
     }
 
-    /// 信任库（配对成功后由上层写入，这里只读）。
+    /// 信任库快照。
     ///
-    /// **当前恒为空**：本层还没有「配对成功后写指纹」的通路，
-    /// 连接时的可信判定靠 [`PeerInfo::fingerprint`] 固定的指纹。
-    pub fn trust_store(&self) -> &TrustStore {
-        &self.trust
+    /// 返回克隆，避免把内部锁暴露出去。运行期写入用
+    /// [`BeamClient::add_trusted_fingerprint`] / [`BeamClient::remove_trusted_fingerprint`]。
+    pub fn trust_store(&self) -> TrustStore {
+        self.trust
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// 本机 TLS 身份（§3.3）。
-    ///
-    /// **当前不持久化**：见 [`BeamClient`] 的字段说明。
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// 导出当前身份的 PEM（证书, PKCS#8 私钥），供 Android KeyStore 加密保存。
+    ///
+    /// 私钥只出现在返回值里，本方法不写日志。
+    pub fn identity_pem(&self) -> (String, String) {
+        self.identity_material.clone()
+    }
+
+    /// 把指纹写入信任库。不是 64 位十六进制时返回 [`FfiError::InvalidPayload`]。
+    ///
+    /// 写入对已经交给传输层的校验器立即可见。
+    pub fn add_trusted_fingerprint(
+        &self,
+        fp: &str,
+        name: &str,
+        platform: &str,
+    ) -> Result<(), FfiError> {
+        let parsed = parse_trust_fingerprint(fp)?;
+        self.trust
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .upsert(TrustedPeer::new(parsed, name, platform, unix_secs()));
+        Ok(())
+    }
+
+    /// 从信任库移除指纹。指纹非法或本来就不存在时返回 `false`。
+    pub fn remove_trusted_fingerprint(&self, fp: &str) -> bool {
+        let Ok(parsed) = Fingerprint::from_hex(fp.trim()) else {
+            return false;
+        };
+        self.trust
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&parsed)
     }
 
     /// 开始浏览局域网主机（§3.12 `browse(listener)`）。
@@ -503,7 +578,7 @@ impl BeamClient {
     ) -> Result<FfiSession, FfiError> {
         let pinned = pinned_fingerprint(&peer.fingerprint)?;
         let verifier: Arc<dyn PeerVerifier> = Arc::new(ClientPeerVerifier {
-            trust: self.trust.clone(),
+            trust: Arc::clone(&self.trust),
             pinned,
         });
         // 地址解析是异步的（可能是主机名）：这里只把它解析出来，
@@ -648,6 +723,374 @@ fn spawn_session_worker(
         .map_err(|e| FfiError::ConnectFailed {
             reason: format!("启动会话线程失败: {e}"),
         })
+}
+
+/// Opus 帧解码器（A-06）。
+///
+/// `opus-decode` feature 打开时复用 [`beam_audio::OpusDecoderImpl`]；
+/// 关闭时 [`OpusDecoder::decode_frame`] 返回 [`FfiError::Unsupported`]（`E14005`），
+/// 不伪造静音。
+pub struct OpusDecoder {
+    sample_rate: u32,
+    channels: u16,
+    #[cfg(feature = "opus-decode")]
+    inner: Mutex<beam_audio::OpusDecoderImpl>,
+}
+
+impl std::fmt::Debug for OpusDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpusDecoder")
+            .field("sample_rate", &self.sample_rate)
+            .field("channels", &self.channels)
+            .finish()
+    }
+}
+
+impl OpusDecoder {
+    /// 按采样率与声道数创建解码器。任一为 0 时返回 [`FfiError::InvalidPayload`]。
+    ///
+    /// feature 关闭时构造仍然成功，解码才返回 [`FfiError::Unsupported`]。
+    pub fn new(sample_rate: u32, channels: u16) -> Result<Self, FfiError> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(FfiError::InvalidPayload {
+                reason: "采样率与声道数必须大于 0".to_string(),
+            });
+        }
+        #[cfg(feature = "opus-decode")]
+        {
+            let cfg = beam_audio::AudioConfig {
+                sample_rate,
+                channels,
+                ..beam_audio::AudioConfig::default()
+            };
+            let inner = beam_audio::OpusDecoderImpl::new(cfg).map_err(map_audio_error)?;
+            Ok(Self {
+                sample_rate,
+                channels,
+                inner: Mutex::new(inner),
+            })
+        }
+        #[cfg(not(feature = "opus-decode"))]
+        {
+            Ok(Self {
+                sample_rate,
+                channels,
+            })
+        }
+    }
+
+    /// 解码一帧 Opus，返回交错的 PCM16。
+    pub fn decode_frame(&self, packet: &[u8]) -> Result<Vec<i16>, FfiError> {
+        #[cfg(feature = "opus-decode")]
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let frame =
+                beam_audio::OpusDecoder::decode(&mut *guard, packet).map_err(map_audio_error)?;
+            Ok(pcm_bytes_to_i16(&frame.samples))
+        }
+        #[cfg(not(feature = "opus-decode"))]
+        {
+            let _ = packet;
+            Err(FfiError::Unsupported)
+        }
+    }
+}
+
+/// 把小端交错的 PCM 字节还原成 `i16`。
+#[cfg(feature = "opus-decode")]
+fn pcm_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
+    bytes
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
+}
+
+/// `opus-decode` 打开时，把音频层错误映射到 FFI 错误码。
+#[cfg(feature = "opus-decode")]
+fn map_audio_error(err: beam_audio::AudioError) -> FfiError {
+    match err {
+        beam_audio::AudioError::BackendDisabled => FfiError::Unsupported,
+        other => FfiError::ConnectFailed {
+            reason: format!("{} {}", other.code_str(), other.text()),
+        },
+    }
+}
+
+/// 成对还原身份；都空则现场生成。只给一半则失败，不换新身份。
+fn load_identity(config: &ClientConfig) -> Result<(Identity, (String, String)), FfiError> {
+    match (
+        nonempty(config.identity_cert_pem.as_deref()),
+        nonempty(config.identity_key_pem.as_deref()),
+    ) {
+        (None, None) => generate_identity(),
+        (Some(cert_pem), Some(key_pem)) => restore_identity(cert_pem, key_pem),
+        _ => Err(FfiError::ConnectFailed {
+            reason: "身份证书与私钥必须成对提供".to_string(),
+        }),
+    }
+}
+
+/// 去掉空白后为空则视为未提供。
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// 现场生成身份，并从 `BEAMID01` blob 导出规范 PEM。
+fn generate_identity() -> Result<(Identity, (String, String)), FfiError> {
+    let store = SnapshotKeyStore::new(None);
+    let identity = Identity::load_or_create(&store).map_err(|e| FfiError::ConnectFailed {
+        reason: format!("生成本机 TLS 身份失败: {e}"),
+    })?;
+    let blob = store.snapshot().ok_or_else(|| FfiError::ConnectFailed {
+        reason: "生成本机 TLS 身份后没有拿到材料".to_string(),
+    })?;
+    Ok((identity, pem_from_blob(&blob)?))
+}
+
+/// 用 PEM 还原身份。材料无效时拒绝静默生成新身份。
+fn restore_identity(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(Identity, (String, String)), FfiError> {
+    let cert_der = decode_pem(cert_pem, "CERTIFICATE")?;
+    let key_der = decode_pem(key_pem, "PRIVATE KEY")?;
+    if cert_der.is_empty() || key_der.is_empty() {
+        return Err(FfiError::ConnectFailed {
+            reason: "身份证书或私钥为空".to_string(),
+        });
+    }
+    let blob = identity_blob(&cert_der, &key_der)?;
+    let store = SnapshotKeyStore::new(Some(blob.clone()));
+    let identity = Identity::load_or_create(&store).map_err(|e| FfiError::ConnectFailed {
+        reason: format!("还原本机 TLS 身份失败: {e}"),
+    })?;
+    let saved = store.snapshot().unwrap_or_default();
+    let loaded_cert = identity
+        .certificate_chain()
+        .into_iter()
+        .next()
+        .map(|cert| cert.as_ref().to_vec())
+        .unwrap_or_default();
+    if saved != blob || loaded_cert != cert_der {
+        return Err(FfiError::ConnectFailed {
+            reason: "持久化身份材料无效，已拒绝生成新身份".to_string(),
+        });
+    }
+    Ok((identity, pem_from_blob(&blob)?))
+}
+
+/// 把配置里的指纹预载进信任库。空白跳过，非空非法则失败。
+fn preload_trust(config: &ClientConfig) -> Result<TrustStore, FfiError> {
+    let mut store = TrustStore::new();
+    let paired_at = unix_secs();
+    for raw in &config.trusted_fingerprints {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let fp = parse_trust_fingerprint(raw)?;
+        store.upsert(TrustedPeer::new(fp, "", &config.platform, paired_at));
+    }
+    Ok(store)
+}
+
+/// 解析 64 位十六进制指纹。
+fn parse_trust_fingerprint(raw: &str) -> Result<Fingerprint, FfiError> {
+    Fingerprint::from_hex(raw.trim()).map_err(|e| FfiError::InvalidPayload {
+        reason: format!("信任指纹非法: {e}"),
+    })
+}
+
+/// 当前 Unix 秒。时钟回拨时记 0。
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// 把身份 blob 交给 [`Identity::load_or_create`] 的内存后端。
+struct SnapshotKeyStore {
+    blob: Mutex<Option<Vec<u8>>>,
+}
+
+impl SnapshotKeyStore {
+    fn new(blob: Option<Vec<u8>>) -> Self {
+        Self {
+            blob: Mutex::new(blob),
+        }
+    }
+
+    fn snapshot(&self) -> Option<Vec<u8>> {
+        self.blob
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl KeyStore for SnapshotKeyStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, beam_pair::PairError> {
+        Ok(self.snapshot())
+    }
+
+    fn save(&self, blob: &[u8]) -> Result<(), beam_pair::PairError> {
+        *self
+            .blob
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(blob.to_vec());
+        Ok(())
+    }
+}
+
+/// `BEAMID01` + 证书长度 + 证书 DER + 私钥 DER。布局与 `beam-pair` 的私有 blob 一致。
+fn identity_blob(cert_der: &[u8], key_der: &[u8]) -> Result<Vec<u8>, FfiError> {
+    let len = u32::try_from(cert_der.len()).map_err(|_| FfiError::ConnectFailed {
+        reason: "身份证书过长".to_string(),
+    })?;
+    let mut blob = Vec::with_capacity(12 + cert_der.len() + key_der.len());
+    blob.extend_from_slice(b"BEAMID01");
+    blob.extend_from_slice(&len.to_be_bytes());
+    blob.extend_from_slice(cert_der);
+    blob.extend_from_slice(key_der);
+    Ok(blob)
+}
+
+/// 从 blob 拆出证书与私钥，再编成 PEM。
+fn pem_from_blob(blob: &[u8]) -> Result<(String, String), FfiError> {
+    let (cert_der, key_der) = split_identity_blob(blob)?;
+    Ok((
+        encode_pem("CERTIFICATE", &cert_der),
+        encode_pem("PRIVATE KEY", &key_der),
+    ))
+}
+
+/// 拆开身份 blob。格式不对时失败，避免把坏材料当成新身份。
+fn split_identity_blob(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FfiError> {
+    if blob.len() < 12 || &blob[..8] != b"BEAMID01" {
+        return Err(FfiError::ConnectFailed {
+            reason: "身份材料格式无法识别".to_string(),
+        });
+    }
+    let len = u32::from_be_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+    let cert_end = 12usize
+        .checked_add(len)
+        .ok_or_else(|| FfiError::ConnectFailed {
+            reason: "身份证书长度溢出".to_string(),
+        })?;
+    if blob.len() <= cert_end {
+        return Err(FfiError::ConnectFailed {
+            reason: "身份材料缺少私钥".to_string(),
+        });
+    }
+    Ok((blob[12..cert_end].to_vec(), blob[cert_end..].to_vec()))
+}
+
+/// 编成带 64 列换行的 PEM。
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let body = encode_b64(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+/// 取出指定标签的 PEM 正文并做 Base64 解码。
+fn decode_pem(pem: &str, label: &str) -> Result<Vec<u8>, FfiError> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin).ok_or_else(|| FfiError::ConnectFailed {
+        reason: format!("PEM 缺少 {begin}"),
+    })?;
+    let body_start = start + begin.len();
+    let end_at = pem[body_start..]
+        .find(&end)
+        .ok_or_else(|| FfiError::ConnectFailed {
+            reason: format!("PEM 缺少 {end}"),
+        })?
+        + body_start;
+    let filtered: String = pem[body_start..end_at]
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    decode_b64(&filtered).map_err(|_| FfiError::ConnectFailed {
+        reason: format!("{label} PEM 不是合法的 Base64"),
+    })
+}
+
+/// 标准 Base64（带 `=` 填充）。
+fn encode_b64(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= data.len() {
+        let n = (u32::from(data[index]) << 16)
+            | (u32::from(data[index + 1]) << 8)
+            | u32::from(data[index + 2]);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        index += 3;
+    }
+    let rest = data.len() - index;
+    if rest == 1 {
+        let n = u32::from(data[index]) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        let n = (u32::from(data[index]) << 16) | (u32::from(data[index + 1]) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// 解码标准 Base64。长度不是 4 的倍数或含非法字符时失败。
+fn decode_b64(input: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Result<u8, ()> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if pad > 2 {
+            return Err(());
+        }
+        let a = value(chunk[0])?;
+        let b = value(chunk[1])?;
+        let c = if pad == 2 { 0 } else { value(chunk[2])? };
+        let d = if pad >= 1 { 0 } else { value(chunk[3])? };
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1073,5 +1516,110 @@ mod tests {
         let mut bridge = EventBridge::new(NoopSink);
         bridge.forward_frame(&[1, 2, 3], 1, 2, true);
         bridge.forward_event(SessionEvent::Closed);
+    }
+
+    #[test]
+    fn identity_pem_round_trip_keeps_fingerprint() {
+        let client = BeamClient::new(ClientConfig::default()).expect("应当能创建");
+        let (cert, key) = client.identity_pem();
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(key.contains("BEGIN PRIVATE KEY"));
+        let fingerprint = client.identity().fingerprint().to_hex();
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("PRIVATE KEY"), "日志不得带出私钥");
+
+        let restored = BeamClient::new(ClientConfig {
+            identity_cert_pem: Some(cert.clone()),
+            identity_key_pem: Some(key.clone()),
+            ..ClientConfig::default()
+        })
+        .expect("应当能还原身份");
+        assert_eq!(restored.identity().fingerprint().to_hex(), fingerprint);
+        assert_eq!(restored.identity_pem(), (cert, key));
+    }
+
+    #[test]
+    fn half_identity_material_is_rejected() {
+        let err = BeamClient::new(ClientConfig {
+            identity_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n".into(),
+            ),
+            ..ClientConfig::default()
+        })
+        .expect_err("只给证书必须失败");
+        assert_eq!(err.code(), 14003);
+    }
+
+    #[test]
+    fn client_config_debug_redacts_pem() {
+        let config = ClientConfig {
+            identity_cert_pem: Some("SECRET-CERT".into()),
+            identity_key_pem: Some("SECRET-KEY".into()),
+            ..ClientConfig::default()
+        };
+        let text = format!("{config:?}");
+        assert!(!text.contains("SECRET"));
+        assert!(text.contains("<redacted>"));
+    }
+
+    #[test]
+    fn trust_preload_add_and_remove() {
+        let fp = "ab".repeat(32);
+        let client = BeamClient::new(ClientConfig {
+            platform: "android".into(),
+            trusted_fingerprints: vec!["  ".into(), fp.clone()],
+            ..ClientConfig::default()
+        })
+        .expect("合法指纹应当能预载");
+        let parsed = Fingerprint::from_hex(&fp).expect("指纹");
+        assert!(client.trust_store().is_trusted(&parsed));
+
+        assert!(client.remove_trusted_fingerprint(&fp));
+        assert!(!client.trust_store().is_trusted(&parsed));
+        assert!(!client.remove_trusted_fingerprint(&fp));
+        assert!(!client.remove_trusted_fingerprint("zz"));
+
+        client
+            .add_trusted_fingerprint(&fp, "客厅", "windows")
+            .expect("应当能写入");
+        let peer = client
+            .trust_store()
+            .get(&parsed)
+            .expect("写入后必须能查到")
+            .clone();
+        assert_eq!(peer.name, "客厅");
+        assert_eq!(peer.platform, "windows");
+
+        let err = client
+            .add_trusted_fingerprint("9F2AC0D1", "", "")
+            .expect_err("短指纹必须拒绝");
+        assert_eq!(err.code(), 14001);
+    }
+
+    #[test]
+    fn invalid_preloaded_fingerprint_fails_new() {
+        let err = BeamClient::new(ClientConfig {
+            trusted_fingerprints: vec!["9F2AC0D1".into()],
+            ..ClientConfig::default()
+        })
+        .expect_err("预载短指纹必须失败");
+        assert_eq!(err.code(), 14001);
+    }
+
+    #[test]
+    fn opus_decoder_rejects_zero_rate() {
+        let err = OpusDecoder::new(0, 2).expect_err("采样率为 0 必须失败");
+        assert_eq!(err.code(), 14001);
+    }
+
+    #[cfg(not(feature = "opus-decode"))]
+    #[test]
+    fn opus_decode_without_feature_is_unsupported() {
+        let decoder = OpusDecoder::new(48_000, 2).expect("关闭 feature 时仍应能构造");
+        let err = decoder
+            .decode_frame(&[0x00])
+            .expect_err("未启用解码必须失败");
+        assert_eq!(err.code(), 14005);
+        assert_eq!(err.code_str(), "E14005");
     }
 }

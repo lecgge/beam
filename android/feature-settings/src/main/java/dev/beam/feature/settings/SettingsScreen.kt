@@ -29,6 +29,7 @@ import dev.beam.core.data.BeamSettings
 import dev.beam.core.data.DecoderPreference
 import dev.beam.core.data.ThemeMode
 import dev.beam.core.data.ui.BeamTokens
+import dev.beam.core.data.ui.tvFocusTarget
 import dev.beam.core.net.VideoCodec
 
 /**
@@ -53,6 +54,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     /** 性能面板入口（仅 debug 构建提供；null 时不显示）。 */
     onOpenPerf: (() -> Unit)? = null,
+    /** TV 形态补焦点描边与 D-pad。手机端保持 false，外观不变。 */
+    isTv: Boolean = false,
 ) {
     val settings = state.settings
     Column(
@@ -62,7 +65,7 @@ fun SettingsScreen(
             .verticalScroll(rememberScrollState())
             .padding(BeamTokens.SpacingXl),
     ) {
-        TextButton(onClick = onBack) { Text("← 返回") }
+        TextButton(onClick = onBack, modifier = Modifier.tvFocusTarget(isTv)) { Text("← 返回") }
         Text(
             text = "串流设置",
             style = MaterialTheme.typography.titleLarge,
@@ -76,6 +79,7 @@ fun SettingsScreen(
                 label = "分辨率",
                 options = RESOLUTIONS.map { "${it.first}x${it.second}" },
                 selected = "${settings.width}x${settings.height}",
+                isTv = isTv,
                 onSelect = { index ->
                     val (w, h) = RESOLUTIONS[index]
                     onResolutionChange(w, h)
@@ -85,12 +89,14 @@ fun SettingsScreen(
                 label = "帧率",
                 options = FPS_OPTIONS.map { it.toString() },
                 selected = settings.fps.toString(),
+                isTv = isTv,
                 onSelect = { index -> onFpsChange(FPS_OPTIONS[index]) },
             )
             SegmentedRow(
                 label = "码率",
                 options = BITRATE_OPTIONS.map { "$it Mbps" },
                 selected = "${settings.bitrateKbps / 1000} Mbps",
+                isTv = isTv,
                 onSelect = { index -> onBitrateChange(BITRATE_OPTIONS[index] * 1000) },
             )
         }
@@ -106,12 +112,14 @@ fun SettingsScreen(
                     VideoCodec.HEVC -> "HEVC"
                     VideoCodec.AV1 -> "AV1"
                 },
+                isTv = isTv,
                 onSelect = { index -> onCodecChange(VideoCodec.entries[index]) },
             )
             SegmentedRow(
                 label = "FEC 冗余",
                 options = FEC_OPTIONS.map { "${(it * 100).toInt()}%" },
                 selected = "${(settings.fecRatio * 100).toInt()}%",
+                isTv = isTv,
                 onSelect = { index -> onFecChange(FEC_OPTIONS[index]) },
             )
         }
@@ -127,6 +135,7 @@ fun SettingsScreen(
                     DecoderPreference.LOW_LATENCY -> "低延迟"
                     DecoderPreference.SYSTEM -> "系统"
                 },
+                isTv = isTv,
                 onSelect = { index -> onDecoderPreferenceChange(DecoderPreference.entries[index]) },
             )
             Text(
@@ -139,8 +148,13 @@ fun SettingsScreen(
         Spacer(Modifier.height(BeamTokens.SpacingMd))
 
         SettingsCard(title = "显示与音频") {
-            SwitchRow(label = "统计浮层", checked = settings.overlayEnabled, onChange = onOverlayChange)
-            SwitchRow(label = "音频", checked = settings.audioEnabled, onChange = onAudioChange)
+            SwitchRow(
+                label = "统计浮层",
+                checked = settings.overlayEnabled,
+                isTv = isTv,
+                onChange = onOverlayChange,
+            )
+            SwitchRow(label = "音频", checked = settings.audioEnabled, isTv = isTv, onChange = onAudioChange)
             SegmentedRow(
                 label = "主题",
                 options = listOf("跟随系统", "浅色", "深色"),
@@ -149,6 +163,7 @@ fun SettingsScreen(
                     ThemeMode.LIGHT -> "浅色"
                     ThemeMode.DARK -> "深色"
                 },
+                isTv = isTv,
                 onSelect = { index -> onThemeChange(ThemeMode.entries[index]) },
             )
         }
@@ -159,10 +174,12 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(BeamTokens.SpacingSm),
         ) {
-            TextButton(onClick = onReset) { Text("恢复默认设置") }
+            TextButton(onClick = onReset, modifier = Modifier.tvFocusTarget(isTv)) { Text("恢复默认设置") }
             // 性能面板入口（AN-23）：只在 debug 构建里提供。
             onOpenPerf?.let { open ->
-                TextButton(onClick = open) { Text("性能面板（Debug）") }
+                TextButton(onClick = open, modifier = Modifier.tvFocusTarget(isTv)) {
+                    Text("性能面板（Debug）")
+                }
             }
         }
         Spacer(Modifier.height(BeamTokens.SpacingXl))
@@ -195,6 +212,7 @@ private fun SegmentedRow(
     label: String,
     options: List<String>,
     selected: String,
+    isTv: Boolean,
     onSelect: (Int) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = BeamTokens.SpacingSm)) {
@@ -212,6 +230,7 @@ private fun SegmentedRow(
                 val isSelected = option == selected
                 Box(
                     modifier = Modifier
+                        .tvFocusTarget(isTv)
                         .border(
                             width = 1.dp,
                             color = if (isSelected) MaterialTheme.colorScheme.primary
@@ -239,9 +258,17 @@ private fun SegmentedRow(
 }
 
 @Composable
-private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(
+    label: String,
+    checked: Boolean,
+    isTv: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = BeamTokens.SpacingXs),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFocusTarget(isTv)
+            .padding(vertical = BeamTokens.SpacingXs),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {

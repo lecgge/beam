@@ -17,6 +17,8 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # uniffi 导出面。默认关闭，保证 crate 本身始终可编译（§3.12）。
 uniffi = ["dep:uniffi"]
+# 复用 beam-audio 的 Opus 解码。默认关闭，不把 ffmpeg 或 Windows 音频拉进默认构建。
+opus-decode = ["dep:beam-audio", "beam-audio/opus"]
 
 [dependencies]
 beam-proto = { workspace = true }
@@ -24,6 +26,7 @@ beam-session = { workspace = true }
 beam-net = { workspace = true }
 beam-pair = { workspace = true }
 beam-discovery = { workspace = true }
+beam-audio = { workspace = true, optional = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 # §3.12「Rust tokio 运行时在 so 内」：客户端持有一个常驻 tokio 运行时，

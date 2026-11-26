@@ -36,7 +36,7 @@ fun BeamRoot(container: AppContainer, isTv: Boolean = false) {
     BeamTheme(darkTheme = darkTheme, tv = isTv) {
         RequestNotificationPermissionOnFirstLaunch()
         Box(modifier = Modifier.fillMaxSize()) {
-            BeamNavHost(container = container)
+            BeamNavHost(container = container, isTv = isTv)
             // Toast 宿主：短提示浮在底部，自动消失（§16「组件：Toast」）。
             BeamToastHost(
                 modifier = Modifier

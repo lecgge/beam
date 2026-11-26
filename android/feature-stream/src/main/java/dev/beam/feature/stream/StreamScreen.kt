@@ -1,7 +1,6 @@
 package dev.beam.feature.stream
 
 import android.view.Surface
-import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,10 +18,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -32,6 +31,7 @@ import dev.beam.core.input.beamKeyInput
 import dev.beam.core.input.beamTouchInput
 import dev.beam.core.net.InputEvent
 import dev.beam.core.net.SessionStats
+import dev.beam.core.renderer.StreamSurfaceController
 
 /**
  * 串流页（§3.12 `:feature-stream`）。
@@ -57,8 +57,6 @@ fun StreamScreen(
     onInput: (InputEvent) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-
     // 沉浸式：串流中隐藏状态栏与导航栏（粘性沉浸），离开时恢复（PP-04）。
     StreamImmersiveEffect(
         enabled = state.phase == StreamPhase.STREAMING || state.phase == StreamPhase.RECONNECTING,
@@ -75,29 +73,24 @@ fun StreamScreen(
             .beamTouchInput(onEvent = onInput)
             .beamKeyInput(onEvent = onInput),
     ) {
+        // Surface 生命周期归 :core-renderer（AN-36）。本页只交接 holder。
+        val surfaceController = remember {
+            StreamSurfaceController()
+        }
+        surfaceController.onSurfaceReady = onSurfaceAvailable
+        surfaceController.onSurfaceDestroyed = onSurfaceDestroyed
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            onSurfaceAvailable(holder.surface)
-                        }
-
-                        override fun surfaceChanged(
-                            holder: SurfaceHolder,
-                            format: Int,
-                            width: Int,
-                            height: Int,
-                        ) {
-                            onSurfaceAvailable(holder.surface)
-                        }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            onSurfaceDestroyed()
-                        }
-                    })
+                SurfaceView(ctx).also { view ->
+                    surfaceController.attach(view.holder, state.targetFps)
                 }
+            },
+            update = {
+                surfaceController.updateTargetFps(state.targetFps)
+            },
+            onRelease = {
+                surfaceController.detach()
             },
         )
 

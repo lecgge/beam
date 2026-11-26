@@ -161,6 +161,9 @@ class PairingViewModel(
 
     private suspend fun onPaired(peer: Peer) {
         hostRepo.upsert(TrustedHost(peer = peer.copy(trusted = true), pairedAtMs = clock()))
+        if (peer.fingerprint.isNotBlank()) {
+            client.addTrustedFingerprint(peer.fingerprint, peer.name, peer.platform)
+        }
         _state.update { it.copy(peer = peer.copy(trusted = true), phase = PairingPhase.SUCCESS, pin = "") }
     }
 

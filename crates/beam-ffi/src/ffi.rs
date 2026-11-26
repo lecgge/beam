@@ -44,10 +44,9 @@
 //!
 //! 1. **热路径 JNI DirectByteBuffer 未实现**：帧数据经 uniffi 的 `Vec<u8>` 传递，
 //!    每帧一次拷贝（[`FrameSink::on_frame`]）。设计见 crate 级文档「热路径」一节。
-//! 2. **身份持久化与信任库写入未实现**：`beam-ffi` 每次 [`BeamClient::new`]
-//!    现场生成一份自签身份（不落盘），信任库恒为空——对端可信与否靠
-//!    `Peer::fingerprint` 固定的指纹判定。持久化必须由上层（Android `core-data`）
-//!    提供存储后端后接上。
+//! 2. **身份材料由上层落盘**：[`BeamClientConfig`] 可传入成对的 PEM，
+//!    [`BeamClient::identity_pem`] 导出当前身份供 Android KeyStore 加密保存。
+//!    信任库可预载，也可在运行期 [`BeamClient::add_trusted_fingerprint`] 写入。
 //! 3. **帧数据是编码码流**：解码在 Kotlin 侧做（§3.12「不负责：解码 / 渲染」），
 //!    `on_frame` 的 `data` 是 H.264 / HEVC / AV1 码流，`key` 是 IDR 标记。
 
@@ -154,6 +153,12 @@ pub struct BeamClientConfig {
     /// 内部 [`crate::client::ClientConfig`] 只有 `auto_reconnect` 开关，
     /// 这里用「超时是否配置」推导该开关。
     pub reconnect_timeout_ms: i32,
+    /// 已持久化的证书 PEM。空串表示没有；必须与 [`Self::identity_key_pem`] 成对。
+    pub identity_cert_pem: String,
+    /// 已持久化的 PKCS#8 私钥 PEM。空串表示没有。
+    pub identity_key_pem: String,
+    /// 启动时预载入信任库的指纹。空白项由内部配置跳过。
+    pub trusted_fingerprints: Vec<String>,
 }
 
 impl BeamClientConfig {
@@ -164,8 +169,30 @@ impl BeamClientConfig {
             platform: "android".to_string(),
             auto_reconnect: self.reconnect_timeout_ms > 0,
             enable_logging: !self.log_level.is_empty() && self.log_level != "off",
+            identity_cert_pem: blank_to_option(&self.identity_cert_pem),
+            identity_key_pem: blank_to_option(&self.identity_key_pem),
+            trusted_fingerprints: self.trusted_fingerprints.clone(),
         }
     }
+}
+
+/// 空白（含纯空白）视为未提供。
+fn blank_to_option(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 当前身份的 PEM，供上层加密保存。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityPem {
+    /// 证书 PEM。
+    pub cert_pem: String,
+    /// PKCS#8 私钥 PEM。
+    pub key_pem: String,
 }
 
 /// 主机信息（§3.12 `peer`）。
@@ -1023,6 +1050,62 @@ impl BeamClient {
             .map_err(BeamError::from)?;
         Ok(Arc::new(Session { core: handle }))
     }
+
+    /// 导出当前身份的 PEM（证书 + PKCS#8 私钥）。
+    pub fn identity_pem(&self) -> IdentityPem {
+        let (cert_pem, key_pem) = self.core.identity_pem();
+        IdentityPem { cert_pem, key_pem }
+    }
+
+    /// 把指纹写入信任库。非法指纹返回 [`BeamError::InvalidPayload`]。
+    pub fn add_trusted_fingerprint(
+        &self,
+        fp: String,
+        name: String,
+        platform: String,
+    ) -> Result<(), BeamError> {
+        self.core
+            .add_trusted_fingerprint(&fp, &name, &platform)
+            .map_err(BeamError::from)
+    }
+
+    /// 从信任库移除指纹。本来就不存在时返回 `false`。
+    pub fn remove_trusted_fingerprint(&self, fp: String) -> bool {
+        self.core.remove_trusted_fingerprint(&fp)
+    }
+}
+
+/// Opus 解码器（A-06）。
+///
+/// `opus-decode` feature 关闭时 [`OpusDecoder::decode_frame`] 返回
+/// [`BeamError::Unsupported`]（`E14005`），不伪造静音。
+#[derive(uniffi::Object)]
+pub struct OpusDecoder {
+    core: crate::client::OpusDecoder,
+}
+
+#[uniffi::export]
+impl OpusDecoder {
+    /// 按采样率与声道数创建。负数或 0 返回 [`BeamError::InvalidPayload`]。
+    #[uniffi::constructor]
+    pub fn new(sample_rate: i32, channels: i32) -> Result<Self, BeamError> {
+        if sample_rate <= 0 || channels <= 0 || channels > i32::from(u16::MAX) {
+            return Err(BeamError::InvalidPayload {
+                reason: "采样率与声道数必须大于 0".to_string(),
+            });
+        }
+        let core = crate::client::OpusDecoder::new(sample_rate as u32, channels as u16)
+            .map_err(BeamError::from)?;
+        Ok(Self { core })
+    }
+
+    /// 解码一帧 Opus，返回交错的 PCM16。
+    ///
+    /// `packet` 按值接收是 uniffi 的约定（Kotlin `List<Short>` 的入参是拥有所有权的缓冲）。
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn decode_frame(&self, packet: Vec<u8>) -> Result<Vec<i16>, BeamError> {
+        self.core.decode_frame(&packet).map_err(BeamError::from)
+    }
 }
 
 /// 会话句柄（§3.9）。
@@ -1510,5 +1593,51 @@ mod tests {
             value: 0.0,
         };
         assert!(unknown.to_core_events().is_empty());
+    }
+
+    fn empty_config() -> BeamClientConfig {
+        BeamClientConfig {
+            client_name: "phone".to_string(),
+            log_level: String::new(),
+            fec_ratio: 0.0,
+            jitter_frames: 0,
+            connect_timeout_ms: 0,
+            reconnect_timeout_ms: 0,
+            identity_cert_pem: String::new(),
+            identity_key_pem: String::new(),
+            trusted_fingerprints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn client_config_carries_identity_fields() {
+        let mut cfg = empty_config();
+        cfg.identity_cert_pem = "CERT".to_string();
+        cfg.identity_key_pem = " KEY ".to_string();
+        cfg.trusted_fingerprints = vec!["ab".to_string()];
+        let core = cfg.to_core();
+        assert_eq!(core.identity_cert_pem.as_deref(), Some("CERT"));
+        assert_eq!(core.identity_key_pem.as_deref(), Some("KEY"));
+        assert_eq!(core.trusted_fingerprints, vec!["ab".to_string()]);
+    }
+
+    #[test]
+    fn blank_identity_pem_is_none() {
+        let mut cfg = empty_config();
+        cfg.identity_cert_pem = "  ".to_string();
+        cfg.identity_key_pem = String::new();
+        let core = cfg.to_core();
+        assert!(core.identity_cert_pem.is_none());
+        assert!(core.identity_key_pem.is_none());
+    }
+
+    #[cfg(not(feature = "opus-decode"))]
+    #[test]
+    fn opus_decoder_export_is_unsupported() {
+        let decoder = OpusDecoder::new(48_000, 2).expect("关闭 feature 时仍应能构造");
+        let err = decoder
+            .decode_frame(vec![1, 2, 3])
+            .expect_err("未启用解码必须失败");
+        assert!(matches!(err, BeamError::Unsupported));
     }
 }
