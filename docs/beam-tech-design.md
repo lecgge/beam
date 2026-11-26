@@ -70,11 +70,11 @@ beam/
 每节字段:职责|边界(负责/不负责/依赖/被依赖/禁止)|接口|数据结构|线程模型|错误码|配置|性能预算(T1/T2/T3)|测试|里程碑
 
 ### 3.1 beam-proto
-- 职责:所有线上消息与帧头的定义、序列化(postcard)、版本协商。
-- 边界:只含类型与编解码;不做 IO。依赖 serde/postcard;被 net/session/ffi 依赖;禁止依赖任何平台 crate 或 tokio。
-- 接口:`fn encode<M: Message>(m:&M, buf:&mut BytesMut)`;`fn decode(buf:&[u8]) -> Result<AnyMsg, ProtoError>`;`fn negotiate(local:&Caps, remote:&Caps) -> Result<Agreed, ProtoError>`
+- 职责:所有线上消息与帧头的定义、序列化(postcard)、版本协商;支持默认 `std` 与 `--no-default-features` 下的 `no_std + alloc`。
+- 边界:只含类型与编解码;不做 IO。依赖 serde/postcard/bytes/thiserror;被 net/session/ffi 依赖;禁止依赖任何平台 crate 或 tokio。
+- 接口:`fn encode<M: Message>(m:&M, buf:&mut BytesMut) -> Result<(), ProtoError>`;`fn decode(buf:&[u8]) -> Result<AnyMsg, ProtoError>`;`fn negotiate(local:&Caps, remote:&Caps) -> Result<Agreed, ProtoError>`
 - 数据:`Hello{ver,caps}`、`Caps{codecs,max_res,max_fps,features}`、`StreamConfig`、`InputEvent`、`StatsReport`、`VideoPktHeader`(见第 5 章)。
-- 线程:纯函数。 错误码:`E1xxx`(1001 版本不兼容,1002 解码失败,1003 未知消息)。
+- 线程:纯函数。 错误码:`E1xxx`(1001 版本不兼容,1002 编解码失败/含未知枚举变体,1003 未知消息族标签,1004 能力协商无交集)。
 - 配置:无。 性能:单消息编解码 < 2 µs。 测试:proptest 往返、模糊测试 cargo-fuzz、版本兼容快照。 里程碑:MVP。
 
 ### 3.2 beam-net
@@ -99,7 +99,7 @@ pub struct RateController { pub fn on_feedback(&mut self, fb: &Feedback) -> Bitr
 ### 3.3 beam-pair
 - 职责:Ed25519 自签证书(rcgen);信任库;二维码载荷 `beam://pair?h=ip:port&fp=..&t=token`;SPAKE2 PIN;实现 rustls 校验器。
 - 边界:不做网络 IO(PIN 交换消息由 session 经 net 传递);依赖 proto、rustls、rcgen、spake2;被 net/session/ffi 依赖;禁止依赖 UI。
-- 接口:`Identity::load_or_create(store)`;`fn qr_payload(&self, addr) -> PairPayload`;`PinPairing::start(pin) -> (Self, Msg)`/`finish(msg) -> Result<Fingerprint,_>`;`impl PeerVerifier for TrustStore`。
+- 接口:`Identity::load_or_create(store)`;`fn qr_payload(&self, addr) -> PairPayload`;`PinPairing::start(pin) -> (Self, Msg)`/`finish(msg) -> Result<PinOutcome,_>`（另提供 `finish_fingerprint(msg) -> Result<Fingerprint,_>`）;`impl PeerVerifier for TrustStore`。
 - 数据:`Fingerprint([u8;32])`、`TrustedPeer{fp,name,platform,paired_at,perms}`。
 - 线程:同步 API,在调用方任务内执行。 错误码:`E3xxx`(3001 PIN 错误,3002 次数超限锁定 60 s,3003 token 过期,3004 指纹不匹配)。
 - 配置:`pin_len=4`、`pin_ttl=120s`、`max_attempts=3`。 性能:不在热路径。 测试:中间人模拟、错误 PIN、过期 token。 里程碑:MVP。
@@ -176,7 +176,7 @@ pub struct CapturedFrame { pub tex: ID3D11Texture2D, pub ts_us: u64, pub dirty: 
 - **上屏性能已实测(B20)**:§3.13 的采集器把整链各阶段耗时真的采下来(本机 RTX 3070 / 1080p / HEVC 硬解):**解码**均值 **0.348 ms**、p99 1.500 ms、最大 21.116 ms ⇒ 对 §3.10 的「解码 T1 ≤8 ms」**达标**;**上屏(含 VideoProcessor 转换 + 交换链 Present)**均值 **0.106 ms**、p99 0.375 ms ⇒ 对「上屏等待平均半帧」(60 fps ⇒ 8.33 ms)**达标**。采集入口:`crates/beam-host/examples/client_loopback.rs --features perf-stats`(§7:release 禁开 perf-stats，所以它是独立 feature)。同一次运行里 285 帧全部经转换后搬进交换链、降级 0。
 
 ### 3.11 host-app / client(Tauri,apps/desktop)
-- 职责:UI、托盘、通知;只通过 commands/events 与 Rust 交互;视频帧不经 IPC。
+- 职责:UI、托盘、通知(基于 `tauri-plugin-notification`，由 `notifications_enabled` 开关控制，支持配对请求按 ID 去重与非主动断线 30 s 节流，失败只记日志不打断主流程);只通过 commands/events 与 Rust 交互;视频帧不经 IPC。
 - Commands:`get_host_status`、`start_hosting(opts)`、`stop_hosting`、`get_pairing_code`、`approve_pair(id)`、`reject_pair(id)`、`remove_device(id)`、`list_hosts`、`connect(host_id, pin)`、`disconnect`、`get_settings`、`set_settings(patch)`;debug 下另有 `perf_snapshot`、`perf_export(format)`。
   `pin` 是客户端输入的 4 位 PIN(§3.3 `pin_len=4`);**已配对的主机可传空串**(信任库里已有它的证书指纹,§3.3「证书指纹固定」)。外壳侧对 PIN 做**格式校验**与**尝试预算**(§3.3 `max_attempts=3`,超限锁定 60 s 并报 `E3002`);**SPAKE2 的密码学校验在主机侧**(§3.3)已接线（B21）—— PIN 真的进会话层的 `PairingConfig`，对方验证过才能进串流。未配对的主机回 `E3008`（「还没配对好」）时，桌面端**不报错、不断开**：会话继续按 1 s 间隔重建连接，用户在主机上点「同意」后自动连上。
 - Events:`host://state-changed`、`pair://request`、`pair://code-rotated`、`discovery://updated`、`session://stats`(500 ms)、`session://reconnecting`、`session://disconnected`、`session://waiting-approval`(§3.3：客户端等主机点「同意」，**会话还活着**，不得发「断开」)、`perf://tick`(debug,250 ms)。
@@ -202,6 +202,7 @@ pub struct CapturedFrame { pub tex: ID3D11Texture2D, pub ts_us: u64, pub dirty: 
 - uniffi 导出(beam-ffi):`BeamClient::new(config)`、`browse(listener)`、`pair_qr(payload)`、`pair_pin(peer,pin)`、`connect(peer,cfg,sink: FrameSink)`;`callback interface FrameSink { on_frame(data: Vec<u8>/ByteBuffer, pts_us, capture_ts_us, key) ; on_event(SessionEvent) }`。热路径用 JNI 直接 ByteBuffer(DirectByteBuffer)避免 uniffi 拷贝;控制面走 uniffi。
 - 线程:Rust tokio 运行时在 so 内;帧回调在专用线程 → `queue()`;UI 在 Main。性能:解码 T1 ≤8、T2 ≤5 ms(T3 Android 不作为验收目标)。里程碑:MVP(列表/配对/解码)/v1(TV、手柄、音频)。
 - 错误码(`E14xxx`,与 `crates/beam-ffi/src/error.rs` 逐码一致):`E14001` 配对二维码内容无效、`E14002` PIN 码校验失败、`E14003` 连接主机失败、`E14004` 无法发现局域网主机、`E14005` 当前平台不支持该功能。Kotlin 侧按 `code` 显示中文文案。
+- **Android 高阶架构收口(B28)**:`:core-renderer` 以 `StreamSurfaceController` 统一接管 `SurfaceHolder.Callback` 与刷新率设置;`:core-audio` 提供 NDK AAudio JNI 封装(`aaudio_bridge.cpp`，独占优先失败回退共享)并在加载失败时回退 `AudioTrack`，同时接入 `PcmRingBuffer`;`:core-data` 提供基于 `AndroidKeyStore` AES-GCM 的 `AndroidKeystoreSecretBox` 加密持久化 `HostRepo` 与 `IdentityRepo`，与 `beam-ffi` 的 PEM 身份导入/导出和动态信任库打通;`:feature-discovery` 补齐 `WakeOnLan` 102 字节魔术包;TV 模式在发现/设置/配对页补齐 D-pad 焦点高亮;`beam-ffi` 新增可选 `opus-decode` feature 导出 `OpusDecoder`（未开时返回 `E14005`）。
 
 ### 3.13 beam-perf(perf-stats,仅 Debug)
 - 职责:各阶段耗时直方图(抓屏/颜色转换/编码/分包/RTT/丢包/FEC 恢复/抖动缓冲/解码/渲染/E2E)、码率、帧率、掉帧、CPU/GPU/内存;10 分钟环形缓冲;CSV/JSON 导出。
@@ -283,8 +284,8 @@ sequenceDiagram
 | payload | ≤1184 B | — |
 - FEC:按帧 Reed-Solomon GF(2^8),m = ceil(k×ratio);默认 ratio 0.2,码率 >150 Mbps 降到 0.1,丢包 >2% 升至 0.3。**单组总分片数 k+m ≤ 255**(帧头 `data_shards`/`fec_shards` 各 8 位,组内总分片受限);**k 是分组粒度,实现取 64** —— RS 编码代价 ∝ k,取 64 才能让 §3.2 的「分包+FEC 编码」预算达标(T1 4K60:1.553 ms → 约 0.8 ms)。单帧片数超过单组容量时拆成多个组,各组共享同一 k/m;组号在帧头 `flags` 的 bit3..bit7(5 位,上限 32 组)。
 - 版本协商:Hello 带 `proto_ver` 和 `features` 位图;取双方最大公共主版本;主版本不同直接拒绝(E1001),次版本向后兼容(未知字段忽略,postcard 末尾追加)。
-- 兼容策略:v1 GameStream 兼容层作为独立 crate `beam-gamestream`,只按公开协议行为实现,不参考 GPL 代码。
-- GameStream 兼容层错误码(`E15xxx`,与 `crates/beam-gamestream/src/lib.rs` 逐码一致):`E15001` GameStream 协议版本不兼容、`E15002` 与 GameStream 主机的能力无交集。
+- 兼容策略:v1 GameStream 兼容层作为独立 crate `beam-gamestream`,只按公开协议行为实现(HTTP XML `/serverinfo`/`/applist`/`/pair`/`/launch`/`/resume`/`/cancel` + 4 位 PIN 配对状态机 + RTSP/1.0 握手与 SDP→`StreamConfig` 协商 + 无 IO `GameStreamRouter`),不参考 GPL 代码。
+- GameStream 兼容层错误码(`E15xxx`,与 `crates/beam-gamestream/src/lib.rs` 逐码一致):`E15001` 协议版本不兼容、`E15002` 能力无交集、`E15003` PIN 配对失败、`E15004` 报文格式非法、`E15005` 会话不存在、`E15006` 兼容层未启用。
 
 ## 6. 跨模块约定
 - 时间:所有时间戳为单调时钟微秒 `u64`;主机抓屏时刻为帧的 capture_ts;客户端通过 ClockSync 求偏移。
