@@ -33,8 +33,14 @@
 //!
 //! ## 错误码
 //!
-//! `E1xxx`（§3.1）：`1001` 版本不兼容、`1002` 解码失败、`1003` 未知消息；
-//! `1004` 能力协商失败（同段内扩展，见 [`crate::error`]）。
+//! `E1xxx`（§3.1）：`1001` 版本不兼容、`1002` 消息编解码失败、
+//! `1003` 未知消息族标签；`1004` 能力协商无交集（同段内扩展，见 [`crate::error`]）。
+//!
+//! ## no_std
+//!
+//! 关闭默认的 `std` feature 后，本 crate 只依赖 `core` + `alloc`：
+//! 所有 `std::` 路径均已替换为 `core::` / `alloc::`，
+//! serde / postcard / bytes / thiserror 也在本 crate 内关闭了默认特性。
 //!
 //! ## 线上格式（实现约定）
 //!
@@ -51,7 +57,12 @@
 //!
 //! proptest 往返测试、帧头逐位快照测试、版本兼容测试。
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
 
 pub mod caps;
 pub mod error;

@@ -1,5 +1,9 @@
 //! 能力集、协议版本与协商（§3.1 `Caps`、§5 版本协商）。
 
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;

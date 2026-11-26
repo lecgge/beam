@@ -7,8 +7,15 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::DiscoveryError;
+
 /// 对端没广播平台时的占位值（S1 裁决）。
 pub const UNKNOWN_PLATFORM: &str = "未知平台";
+
+/// Beam 串流服务默认端口（§3.4）。
+///
+/// 组播被防火墙 / AP 隔离阻断时，手动输入 IP 缺省使用该端口。
+pub const DEFAULT_PORT: u16 = 4827;
 
 /// mDNS 服务类型（§3.4）。
 ///
@@ -132,6 +139,60 @@ pub fn host_from_txt(
     }
 }
 
+/// 解析手动输入的主机地址（D-11：组播被阻断时的回退路径）。
+///
+/// 支持两种写法，输入两端的空白会被裁剪：
+///
+/// - `"192.168.1.10"`：端口取 `default_port`；
+/// - `"192.168.1.10:4827"`：端口取冒号后的显式值。
+///
+/// 空输入、非法 IPv4、空端口、非数字 / 越界端口、端口为 0
+/// 均返回 [`DiscoveryError::InvalidInfo`]（`E4004`）。
+///
+/// 手动条目没有 mDNS 全名，`fullname` / `version` 留空；
+/// `fingerprint` 同样留空，由后续信任引导探测并交叉确认后再固定。
+pub fn parse_manual_host(input: &str, default_port: u16) -> Result<DiscoveredHost, DiscoveryError> {
+    let invalid = |reason: String| DiscoveryError::InvalidInfo { reason };
+
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(invalid("手动输入的主机地址为空".to_string()));
+    }
+
+    let (ip_part, port) = match input.rsplit_once(':') {
+        Some((ip, port_text)) => {
+            let port_text = port_text.trim();
+            if port_text.is_empty() {
+                return Err(invalid("手动输入的端口为空".to_string()));
+            }
+            let port = port_text
+                .parse::<u16>()
+                .map_err(|_| invalid(format!("手动输入的端口不合法: {port_text}")))?;
+            (ip.trim(), port)
+        }
+        None => (input, default_port),
+    };
+
+    if port == 0 {
+        return Err(invalid("手动输入的端口不能为 0".to_string()));
+    }
+
+    let address: Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| invalid(format!("手动输入的 IP 地址不合法: {ip_part}")))?;
+
+    Ok(DiscoveredHost {
+        id: format!("manual-{address}:{port}"),
+        name: address.to_string(),
+        version: String::new(),
+        fingerprint: String::new(),
+        port,
+        address,
+        fullname: String::new(),
+        platform: UNKNOWN_PLATFORM.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +293,59 @@ mod tests {
         // 其余字段照常解析 —— 少一个字段不能让主机消失。
         assert_eq!(host.id, "abc");
         assert_eq!(host.port, 4827);
+    }
+
+    #[test]
+    fn manual_host_without_port_uses_default() {
+        let host = parse_manual_host(" 192.168.1.10 ", DEFAULT_PORT).expect("应当能解析");
+        assert_eq!(host.id, "manual-192.168.1.10:4827");
+        assert_eq!(host.name, "192.168.1.10");
+        assert_eq!(host.address, Ipv4Addr::new(192, 168, 1, 10));
+        assert_eq!(host.port, 4827);
+        assert_eq!(host.platform, UNKNOWN_PLATFORM);
+        assert!(host.fingerprint.is_empty(), "指纹应由后续探测交叉确认");
+        assert!(host.fullname.is_empty(), "手动条目没有 mDNS 全名");
+    }
+
+    #[test]
+    fn manual_host_with_explicit_port() {
+        let host = parse_manual_host("10.0.0.5:6000", DEFAULT_PORT).expect("应当能解析");
+        assert_eq!(host.id, "manual-10.0.0.5:6000");
+        assert_eq!(host.name, "10.0.0.5");
+        assert_eq!(host.address, Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(host.port, 6000);
+    }
+
+    #[test]
+    fn manual_host_rejects_invalid_ip() {
+        for input in ["not-an-ip", "999.1.1.1", "192.168.1", "192.168.1.10:"] {
+            let err = parse_manual_host(input, DEFAULT_PORT).expect_err("非法输入必须失败");
+            assert_eq!(err.code(), 4004, "输入 {input:?} 应报 E4004");
+        }
+    }
+
+    #[test]
+    fn manual_host_rejects_zero_port() {
+        let err = parse_manual_host("192.168.1.10:0", DEFAULT_PORT).expect_err("端口 0 必须失败");
+        assert_eq!(err.code(), 4004);
+
+        let err = parse_manual_host("192.168.1.10", 0).expect_err("默认端口 0 必须失败");
+        assert_eq!(err.code(), 4004);
+    }
+
+    #[test]
+    fn manual_host_rejects_empty_input() {
+        for input in ["", "   ", "\t\n"] {
+            let err = parse_manual_host(input, DEFAULT_PORT).expect_err("空输入必须失败");
+            assert_eq!(err.code(), 4004);
+        }
+    }
+
+    #[test]
+    fn manual_host_rejects_out_of_range_port() {
+        for input in ["192.168.1.10:65536", "192.168.1.10:abc", ":4827"] {
+            let err = parse_manual_host(input, DEFAULT_PORT).expect_err("非法端口必须失败");
+            assert_eq!(err.code(), 4004, "输入 {input:?} 应报 E4004");
+        }
     }
 }

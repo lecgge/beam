@@ -15,6 +15,9 @@
 //!
 //! 合计 128 位 = 16 字节，负载上限 1184 B（16 + 1184 = §3.2 的 `max_datagram` 1200）。
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use crate::error::ProtoError;
 
 /// 帧头长度（字节）。

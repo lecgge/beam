@@ -5,6 +5,10 @@
 //! StreamConfig、RequestIdr、SetBitrate、Feedback、ClockSync(t0..t3)、
 //! StatsReport、Resume、Bye、Error{code}。
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +57,7 @@ pub struct Feedback {
     /// 丢包率，万分比（0..=10000；§5 阈值 2% = 200）。
     pub loss: u32,
     /// 往返时延。
-    pub rtt: std::time::Duration,
+    pub rtt: core::time::Duration,
     /// 接收码率，bit/s。
     pub recv_rate: u32,
 }
@@ -203,6 +207,11 @@ pub enum AnyMsg {
 /// 把消息序列化进 `buf`（前置 1 字节消息族标签）。
 ///
 /// 预算：单消息编解码 < 2 µs（§3.1 性能）。
+///
+/// 编码失败与解码失败共用 `E1002`：`E1xxx` 段中只有 `E1002` 承载
+/// 编解码类失败，线上错误码是既定契约，不新增码位。
+/// 使用 `postcard::to_allocvec` 而非 `to_stdvec`，因此 `no_std + alloc`
+/// 与 `std` 两种构建走同一条序列化路径。
 pub fn encode<M: Message>(m: &M, buf: &mut BytesMut) -> Result<(), ProtoError> {
     let payload = postcard::to_allocvec(m).map_err(|e| ProtoError::DecodeFailed {
         reason: format!("postcard 编码失败: {e}"),

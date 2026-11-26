@@ -228,6 +228,15 @@ impl PinPairing {
             shared_key,
         })
     }
+
+    /// 发起方完成交换，只取对端证书指纹（§3.3 `finish` 的便捷封装）。
+    ///
+    /// 与 [`PinPairing::finish`] 完全等价：同样校验 SPAKE2 密钥确认值，
+    /// 不一致返回 `E3001`；成功时丢弃共享密钥，只返回 §3.3 要固定的
+    /// 对端证书指纹。需要共享密钥做后续完整性校验时请用 `finish`。
+    pub fn finish_fingerprint(self, peer_msg: &[u8]) -> Result<Fingerprint, PairError> {
+        self.finish(peer_msg).map(|o| o.fingerprint)
+    }
 }
 
 /// 用共享密钥生成密钥确认值（HMAC-SHA256）。
@@ -294,6 +303,24 @@ mod tests {
         assert_eq!(client_outcome.fingerprint, fp_b);
         assert_eq!(host_outcome.fingerprint, fp_a);
         assert_eq!(client_outcome.shared_key, host_outcome.shared_key);
+    }
+
+    #[test]
+    fn finish_fingerprint_returns_peer_fingerprint() {
+        let fp_a = Fingerprint::from_bytes([3u8; 32]);
+        let fp_b = Fingerprint::from_bytes([4u8; 32]);
+
+        let (client, msg_a) = PinPairing::start("1234");
+        let challenge_a = client_challenge(&msg_a, fp_a);
+
+        let (host_outcome, msg_b) =
+            PinPairing::respond(&challenge_a, "1234").expect("PIN 正确应成功");
+        let challenge_b = host_challenge(&msg_b, fp_b, &host_outcome.shared_key);
+
+        let fingerprint = client
+            .finish_fingerprint(&challenge_b)
+            .expect("密钥确认应通过");
+        assert_eq!(fingerprint, fp_b);
     }
 
     #[test]

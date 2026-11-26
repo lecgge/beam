@@ -66,9 +66,26 @@ impl SessionState {
                 SessionState::Connecting,
                 SessionState::Closed,
             ],
-            SessionState::Pairing => &[SessionState::Connecting, SessionState::Closed],
-            SessionState::Connecting => &[SessionState::Negotiating, SessionState::Closed],
-            SessionState::Negotiating => &[SessionState::Streaming, SessionState::Closed],
+            // §4.1：配对完成后可在**当前连接**直接进入能力协商；
+            // 同时保留 §3.9 `Pairing → Connecting` 的既有路径。
+            SessionState::Pairing => &[
+                SessionState::Connecting,
+                SessionState::Negotiating,
+                SessionState::Closed,
+            ],
+            // §4.1 `Idle → Connecting → Pairing → Negotiating → Streaming`
+            // 要求连接成功后才能开始配对。
+            SessionState::Connecting => &[
+                SessionState::Pairing,
+                SessionState::Negotiating,
+                SessionState::Closed,
+            ],
+            // B8 追加项：协商期传输抖动进入重连，而不是直接判死。
+            SessionState::Negotiating => &[
+                SessionState::Streaming,
+                SessionState::Reconnecting,
+                SessionState::Closed,
+            ],
             SessionState::Streaming => &[SessionState::Reconnecting, SessionState::Closed],
             SessionState::Reconnecting => &[SessionState::Streaming, SessionState::Closed],
             SessionState::Closed => &[],
@@ -174,6 +191,7 @@ mod tests {
             SessionState::Pairing,
             &[
                 SessionState::Connecting,
+                SessionState::Negotiating,
                 SessionState::Closed,
                 SessionState::Error,
             ],
@@ -181,6 +199,7 @@ mod tests {
         (
             SessionState::Connecting,
             &[
+                SessionState::Pairing,
                 SessionState::Negotiating,
                 SessionState::Closed,
                 SessionState::Error,
@@ -190,6 +209,7 @@ mod tests {
             SessionState::Negotiating,
             &[
                 SessionState::Streaming,
+                SessionState::Reconnecting,
                 SessionState::Closed,
                 SessionState::Error,
             ],
@@ -264,6 +284,41 @@ mod tests {
             .expect_err("Connecting 不能直接到 Streaming");
         assert_eq!(err.code(), 9001);
         assert_eq!(m.state(), SessionState::Connecting, "失败后状态不变");
+    }
+
+    /// §4.1 时序：先建立连接，再在**当前连接**上完成配对与能力协商。
+    #[test]
+    fn section_4_1_pairing_after_connect_path() {
+        let mut m = StateMachine::new();
+        for next in [
+            SessionState::Connecting,
+            SessionState::Pairing,
+            SessionState::Negotiating,
+            SessionState::Streaming,
+        ] {
+            m.transition(next)
+                .expect("§4.1 Idle → Connecting → Pairing → Negotiating → Streaming 必须合法");
+        }
+        assert_eq!(m.state(), SessionState::Streaming);
+
+        // 既有 §3.9 路径仍然保留：配对完成后也可以先回到 Connecting。
+        assert!(SessionState::Pairing.can_transition_to(SessionState::Connecting));
+    }
+
+    /// B8 追加项：协商期传输抖动允许进入 Reconnecting，而非直接判死。
+    #[test]
+    fn negotiating_can_enter_reconnecting() {
+        assert!(
+            SessionState::Negotiating.can_transition_to(SessionState::Reconnecting),
+            "协商期抖动必须允许进入重连"
+        );
+
+        let mut m = StateMachine::new();
+        m.transition(SessionState::Connecting).expect("应当允许");
+        m.transition(SessionState::Negotiating).expect("应当允许");
+        m.transition(SessionState::Reconnecting)
+            .expect("B8：Negotiating → Reconnecting 必须合法");
+        assert_eq!(m.state(), SessionState::Reconnecting);
     }
 
     #[test]

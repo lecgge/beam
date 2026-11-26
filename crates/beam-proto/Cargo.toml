@@ -8,11 +8,19 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# §3.1：协议层必须同时可用于 std 与 `no_std + alloc` 环境
+# （Android / 嵌入式对端只链接协议定义，不链接 tokio / 平台 crate）。
+default = ["std"]
+std = ["serde/std", "postcard/use-std", "bytes/std", "thiserror/std"]
+
 [dependencies]
-serde = { workspace = true }
-postcard = { workspace = true }
-thiserror = { workspace = true }
-bytes = { workspace = true }
+# 版本与根 `Cargo.toml` / `Cargo.lock` 保持一致；
+# 本 crate 自己关掉默认特性，由 `std` feature 显式开启 std 支持。
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+thiserror = { version = "2.0", default-features = false }
+bytes = { version = "1", default-features = false }
 
 [dev-dependencies]
 proptest = { workspace = true }

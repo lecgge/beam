@@ -19,6 +19,8 @@
 //! - [`Advertiser::start_with_config`]：按 [`DiscoveryConfig`] 开始广播。
 //! - [`Browser::start`] / [`Browser::start_with_config`]：开始浏览，
 //!   返回一个 `Stream<Item = DiscoveryEvent>`。
+//! - [`parse_manual_host`]：组播被阻断时回退手动 IP（D-11），
+//!   缺省端口见 [`DEFAULT_PORT`]。
 //!
 //! ## 数据结构
 //!
@@ -49,7 +51,8 @@ pub use config::DiscoveryConfig;
 pub use error::{message, DiscoveryError};
 pub use mdns::{Advertiser, Browser, DiscoveryEvent};
 pub use records::{
-    host_from_txt, DiscoveredHost, HostInfo, SERVICE_TYPE, SERVICE_TYPE_FQDN, UNKNOWN_PLATFORM,
+    host_from_txt, parse_manual_host, DiscoveredHost, HostInfo, DEFAULT_PORT, SERVICE_TYPE,
+    SERVICE_TYPE_FQDN, UNKNOWN_PLATFORM,
 };
 
 /// TXT 字段名（§3.4）。
