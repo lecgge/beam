@@ -201,12 +201,14 @@ pub struct CapturedFrame { pub tex: ID3D11Texture2D, pub ts_us: u64, pub dirty: 
 | :core-data | DataStore 设置、信任主机(**通用 UI 组件与设计令牌同置于 :core-data/ui**,不单列 :core-ui 模块) | `SettingsRepo`、`HostRepo` | — |
 - uniffi 导出(beam-ffi):`BeamClient::new(config)`、`browse(listener)`、`pair_qr(payload)`、`pair_pin(peer,pin)`、`connect(peer,cfg,sink: FrameSink)`;`callback interface FrameSink { on_frame(data: Vec<u8>/ByteBuffer, pts_us, capture_ts_us, key) ; on_event(SessionEvent) }`。热路径用 JNI 直接 ByteBuffer(DirectByteBuffer)避免 uniffi 拷贝;控制面走 uniffi。
 - 线程:Rust tokio 运行时在 so 内;帧回调在专用线程 → `queue()`;UI 在 Main。性能:解码 T1 ≤8、T2 ≤5 ms(T3 Android 不作为验收目标)。里程碑:MVP(列表/配对/解码)/v1(TV、手柄、音频)。
+- 错误码(`E14xxx`,与 `crates/beam-ffi/src/error.rs` 逐码一致):`E14001` 配对二维码内容无效、`E14002` PIN 码校验失败、`E14003` 连接主机失败、`E14004` 无法发现局域网主机、`E14005` 当前平台不支持该功能。Kotlin 侧按 `code` 显示中文文案。
 
 ### 3.13 beam-perf(perf-stats,仅 Debug)
 - 职责:各阶段耗时直方图(抓屏/颜色转换/编码/分包/RTT/丢包/FEC 恢复/抖动缓冲/解码/渲染/E2E)、码率、帧率、掉帧、CPU/GPU/内存;10 分钟环形缓冲;CSV/JSON 导出。
 - 门控:cargo feature `perf-stats`(默认关,release 禁止开启,CI 检查);采集宏 `perf_span!("encode")` 在 feature 关闭时展开为空。Android `debugImplementation(project(":feature-perf"))` + `BuildConfig.PERF_STATS`;release 构建 R8 后校验无 perf 类。
 - 接口:`Perf::record(stage, dur)`、`Perf::snapshot() -> PerfSnapshot`、`Perf::export(fmt, path)`。E2E 测量:NTP 式四时间戳时钟同步(每 5 s)+ 回环上屏时间戳交叉校验 + 可选光学实测。
 - 性能:采集开销 < 1% CPU,单点 < 200 ns。里程碑:v1(M2)。
+- 错误码(`E13xxx`,与 `crates/beam-perf` 实际定义一致):`E13001` 性能统计未开启(缺少 `perf-stats` feature)、`E13002` 导出失败。
 
 ### 3.14 beam-config / storage
 - 职责:配置模型、校验、持久化(Windows `%APPDATA%/Beam/config.toml`,信任库 `trust.json`,私钥 DPAPI 加密);Android 用 DataStore + Keystore。
@@ -282,6 +284,7 @@ sequenceDiagram
 - FEC:按帧 Reed-Solomon GF(2^8),m = ceil(k×ratio);默认 ratio 0.2,码率 >150 Mbps 降到 0.1,丢包 >2% 升至 0.3。**单组总分片数 k+m ≤ 255**(帧头 `data_shards`/`fec_shards` 各 8 位,组内总分片受限);**k 是分组粒度,实现取 64** —— RS 编码代价 ∝ k,取 64 才能让 §3.2 的「分包+FEC 编码」预算达标(T1 4K60:1.553 ms → 约 0.8 ms)。单帧片数超过单组容量时拆成多个组,各组共享同一 k/m;组号在帧头 `flags` 的 bit3..bit7(5 位,上限 32 组)。
 - 版本协商:Hello 带 `proto_ver` 和 `features` 位图;取双方最大公共主版本;主版本不同直接拒绝(E1001),次版本向后兼容(未知字段忽略,postcard 末尾追加)。
 - 兼容策略:v1 GameStream 兼容层作为独立 crate `beam-gamestream`,只按公开协议行为实现,不参考 GPL 代码。
+- GameStream 兼容层错误码(`E15xxx`,与 `crates/beam-gamestream/src/lib.rs` 逐码一致):`E15001` GameStream 协议版本不兼容、`E15002` 与 GameStream 主机的能力无交集。
 
 ## 6. 跨模块约定
 - 时间:所有时间戳为单调时钟微秒 `u64`;主机抓屏时刻为帧的 capture_ts;客户端通过 ClockSync 求偏移。

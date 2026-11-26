@@ -15,8 +15,10 @@
 //!
 //! ## 接口
 //!
-//! - [`Advertiser::start`]：开始广播。
-//! - [`Browser::start`]：开始浏览，返回一个 `Stream<Item = DiscoveryEvent>`。
+//! - [`Advertiser::start`]：按默认配置开始广播。
+//! - [`Advertiser::start_with_config`]：按 [`DiscoveryConfig`] 开始广播。
+//! - [`Browser::start`] / [`Browser::start_with_config`]：开始浏览，
+//!   返回一个 `Stream<Item = DiscoveryEvent>`。
 //!
 //! ## 数据结构
 //!
@@ -38,10 +40,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod error;
 pub mod mdns;
 pub mod records;
 
+pub use config::DiscoveryConfig;
 pub use error::{message, DiscoveryError};
 pub use mdns::{Advertiser, Browser, DiscoveryEvent};
 pub use records::{

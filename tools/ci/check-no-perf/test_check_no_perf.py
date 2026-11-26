@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import stat
@@ -165,6 +166,35 @@ class ApkCheckTests(unittest.TestCase):
             self.assertEqual(
                 apk_no_perf.main(["--apk", clean, dirty, "--expect", "perf", "--quiet"]), 1
             )
+
+    # --- 诊断文案必须跟随实际构建类型，而不是一律写 release ---
+
+    def test_apk_build_label_follows_path(self) -> None:
+        cases = {
+            "/repo/app/build/outputs/apk/store/debug/app-store-debug.apk": "debug APK",
+            r"C:\repo\app\build\outputs\apk\internal\release\app-release.apk": "release APK",
+            "/repo/out/custom.apk": "APK",
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(apk_no_perf._apk_build_label(path), expected)
+
+    def test_debug_diagnostic_does_not_claim_release(self) -> None:
+        """用 debug 包做负样本时，报错不能仍写「release APK」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_dir = os.path.join(tmp, "debug")
+            os.makedirs(debug_dir)
+            apk = _write_apk(
+                os.path.join(debug_dir, "app-debug.apk"),
+                b"xxLdev/beam/feature/perf/PerfRecorder;yy",
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                rc = apk_no_perf.main(["--apk", apk, "--quiet"])
+            text = output.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("debug APK", text)
+            self.assertNotIn("release APK", text)
 
 
 class RustCheckTests(unittest.TestCase):

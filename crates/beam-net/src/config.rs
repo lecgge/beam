@@ -19,7 +19,10 @@ pub const HIGH_LOSS_PPM: u32 = 200;
 pub const DEFAULT_FEC_RATIO: f32 = 0.2;
 
 /// 默认最大数据报长度（§3.2 `max_datagram=1200`）。
-pub const DEFAULT_MAX_DATAGRAM: usize = 1200;
+///
+/// **单一真值来源**：由协议层的帧头长度 + 负载上限推导，
+/// 不再在此处独立写死 `1200`，避免协议层调整负载上限后网络层悄悄漂移。
+pub const DEFAULT_MAX_DATAGRAM: usize = beam_proto::FRAME_HEADER_LEN + beam_proto::MAX_PAYLOAD_LEN;
 
 /// 高码率时的 FEC 比例。
 pub const HIGH_BITRATE_FEC_RATIO: f32 = 0.1;
@@ -151,6 +154,16 @@ mod tests {
         assert!(cfg.bitrate_min > 0);
         assert!(cfg.bitrate_max >= cfg.bitrate_min);
         assert_eq!(cfg.max_payload(), 1184);
+    }
+
+    #[test]
+    fn max_datagram_has_a_single_source_of_truth() {
+        assert_eq!(
+            DEFAULT_MAX_DATAGRAM,
+            beam_proto::FRAME_HEADER_LEN + beam_proto::MAX_PAYLOAD_LEN,
+            "默认数据报长度必须由协议层常量推导"
+        );
+        assert_eq!(DEFAULT_MAX_DATAGRAM, 1200);
     }
 
     #[test]

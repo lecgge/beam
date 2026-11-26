@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""release APK「无 perf 类」可执行门禁（§7:276 / 差距清单 X7-15、X13-14）。
+"""APK「无 perf 类」可执行门禁（release / debug 均适用，§7:276 / 差距清单 X7-15、X13-14）。
 
 为什么不能用原来的 `unzip -l "$APK" | grep -i "feature-perf\\|perfstats"`：
 
@@ -33,10 +33,10 @@
 关于 mapping.txt 的判定分两档（理由见下面常量旁的注释）：
 
     - `dev.beam.feature.perf.*`（`:feature-perf` 模块，debug 专属）
-      混淆名出现在 dex 里 = release 构建把 perf 模块打进包了 → **硬失败**。
+      混淆名出现在 dex 里 = 目标构建把 perf 模块打进包了 → **硬失败**。
     - `dev.beam.core.data.perf.*` / `dev.beam.core.net.Perf*` / `dev.beam.app.perf.*`
-      来自 `:core-data` / `:core-net` / `:app` 这些**始终参与 release** 的模块，
-      它们在 release 里存在是现状设计问题（要彻底去掉必须改 android/ 侧，
+      来自 `:core-data` / `:core-net` / `:app` 这些**始终随包发布（release / debug 都参与）**的模块，
+      它们在发布包里存在是现状设计问题（要彻底去掉必须改 android/ 侧，
       例如把性能面板挂到 `BuildConfig.PERF_STATS` 开关后面），
       本脚本只**告警并列出类名**，不硬失败。
 
@@ -94,7 +94,7 @@ TYPE_PATTERNS: Tuple[Tuple[str, bytes], ...] = (
 #:
 #: `PerfUiState` 是 `:core-data` 里一个 Kotlin data class，编译器生成的
 #: `toString()` 会把 `"PerfUiState(fps=0.0, bitrateKbps=0.0, ...)"` 当成
-#: **字符串常量**写进 dex。R8 混淆的是类名，改不了这个字面量，所以 release
+#: **字符串常量**写进 dex。R8 混淆的是类名，改不了这个字面量，所以发布包
 #: dex 里必然残留 1 处 `PerfUiState` 命中 —— 它不代表 perf 采集代码进了包。
 KNOWN_EXCLUSIONS: Tuple[Tuple[str, str], ...] = (
     ("PerfUiState", "Kotlin data class 的 toString() 字面量，R8 混淆不影响，非采集代码"),
@@ -107,7 +107,7 @@ ALL_PATTERNS: Tuple[Tuple[str, bytes], ...] = NAMESPACE_PATTERNS + TYPE_PATTERNS
 #: mapping.txt 的类级行：`原始类名 -> 混淆名:`（行首无空白）。
 MAPPING_CLASS_RE = re.compile(r"^(\S+) -> (\S+):\s*$")
 
-#: 只有这些命名空间在 release 中出现才算「硬失败」。
+#: 只有这些命名空间在发布包（release / debug）中出现才算「硬失败」。
 FEATURE_PERF_NAMESPACE = "dev.beam.feature.perf"
 
 
@@ -210,8 +210,8 @@ def check_mapping(mapping_path: str, blobs: Dict[str, bytes]) -> Tuple[List[Mapp
     """返回 (硬失败项, 告警项)。
 
     硬失败：``dev.beam.feature.perf.*`` 的混淆名出现在 dex 里 —— 说明
-    debug 专属的 ``:feature-perf`` 模块被打进了 release 包。
-    告警：其它 perf 命名空间（来自始终参与 release 的模块）被混淆保留在包里。
+    debug 专属的 ``:feature-perf`` 模块被打进了目标 APK。
+    告警：其它 perf 命名空间（来自始终随包发布的模块）被混淆保留在包里。
     """
     hard: List[MappingHit] = []
     soft: List[MappingHit] = []
@@ -240,6 +240,21 @@ def _resolve_apks(pattern: str) -> List[str]:
     if not matches:
         raise FileNotFoundError(f"找不到 APK：{pattern}")
     return matches
+
+
+def _apk_build_label(apk_path: str) -> str:
+    """按路径推断 APK 构建类型，供诊断文案使用。
+
+    旧文案把所有包都写成「release APK」，拿 debug 包做负样本自检时
+    报错会对不上实际对象。路径里没有明确 build type 时退化为中性「APK」。
+    """
+    normalized = apk_path.replace("\\", "/").lower()
+    tokens = set(re.split(r"[^a-z0-9]+", normalized))
+    if "debug" in tokens:
+        return "debug APK"
+    if "release" in tokens:
+        return "release APK"
+    return "APK"
 
 
 def _resolve_mappings(patterns: List[str]) -> List[str]:
@@ -333,8 +348,9 @@ def _check_one_apk(
     if not blobs:
         raise LookupError(f"APK 内没有 classes*.dex：{apk_path}")
 
+    apk_label = _apk_build_label(apk_path)
     if not args.quiet:
-        print(f"[beam] APK: {apk_path}")
+        print(f"[beam] {apk_label}: {apk_path}")
         print(f"[beam] dex 条目: {len(blobs)} 个 → {', '.join(sorted(blobs))}")
 
     dex_hits = scan_dex(blobs)
@@ -349,20 +365,21 @@ def _check_one_apk(
     found = bool(dex_hits) or bool(hard_mapping)
     for hit in dex_hits:
         print(
-            f"::error::{os.path.basename(apk_path)} 的 {hit.dex_name} 中出现 perf 类："
-            f"{hit.pattern} → {hit.context}"
+            f"::error::{apk_label} {os.path.basename(apk_path)} 的 {hit.dex_name} "
+            f"中出现 perf 类：{hit.pattern} → {hit.context}"
         )
     for hit in hard_mapping:
         print(
-            f"::error::R8 映射表显示 debug 专属的 perf 模块被打进 {os.path.basename(apk_path)}：{hit}"
+            f"::error::R8 映射表显示 debug 专属的 perf 模块被打进 "
+            f"{apk_label} {os.path.basename(apk_path)}：{hit}"
         )
 
     if soft_mapping:
         level = "error" if args.strict_mapping else "warning"
         print(
             f"::{level}::R8 映射表显示以下 perf 类被混淆保留在 "
-            f"{os.path.basename(apk_path)} 中"
-            f"（来自始终参与 release 的模块，非 :feature-perf）："
+            f"{apk_label} {os.path.basename(apk_path)} 中"
+            f"（来自 core/app 等始终随包发布的模块，非 :feature-perf）："
         )
         for hit in soft_mapping:
             print(f"::{level}::  {hit}")

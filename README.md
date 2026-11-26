@@ -4,7 +4,7 @@
 
 **Beam** 是一个用 Rust 从头实现的游戏/桌面串流工具,定位为 Sunshine + Moonlight 的易用替代:Windows 电脑做主机,手机、平板、电视和另一台 Windows 电脑做客户端。
 
-> ⚠️ **当前状态:设计阶段,尚无代码。** 本仓库目前只包含产品方案、技术设计文档与交互原型。
+> 🚧 **当前状态：可运行的早期工程（非设计阶段）。** 仓库包含 18 个 Rust crate 组成的 workspace、Tauri 2 桌面端（`apps/desktop`）与 12 个 Android 模块（`android/`）；Windows 主机的抓屏 → 编码 → QUIC → 解码/上屏整链、WASAPI/Opus 音频、扫码/PIN 配对与键鼠回传均已在 Windows 本机完成整链实测。构建原生依赖请先运行 [`tools/dev/setup_native_toolchain.py`](tools/dev/setup_native_toolchain.py)。主要待完成项：Android 真机端到端联调、虚拟显示器/虚拟手柄、FEC 自适应与断线重连、GameStream 兼容层、4K/高帧率档达标、外网与发布流水线。
 
 ## 特性与差异化
 - **单安装包、零网页后台**:主机端是原生桌面 App(Tauri),托盘一键开播。
